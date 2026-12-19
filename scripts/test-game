@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$PATH:$HOME/.cache/pinball-defense/xvfb/usr/bin"
+for tool in xvfb-run Xvfb xauth xdotool import identify; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool (see README.md)" >&2; exit 1; }
+done
+scene=${1:-.agents/skills/playtest/scenes/microwave.ron}
+args=()
+if [[ $scene != --menu ]]; then
+    scene=$(realpath -e "$scene")
+    args=(--load "$scene")
+fi
+if (( $# > 2 )); then
+    echo "Usage: $0 [scene.ron|--menu] [actions.sh]" >&2
+    exit 2
+fi
+actions=
+if (( $# == 2 )); then
+    actions=$(realpath -e "$2")
+fi
+cargo build
+export PINBALL_PLAYTEST=1 RUST_LOG=info BEVY_ASSET_ROOT="$PWD" actions
+out=$(mktemp -d /tmp/pinball-game.XXXXXXXX)
+echo "Game artifacts: $out"
+export out
+if [[ -n ${PINBALL_WORLD_GLB:-} ]]; then
+    world=$(realpath -e "$PINBALL_WORLD_GLB")
+    cp -as "$PWD/assets" "$out/assets"
+    ln -sfn "$world" "$out/assets/models/world.glb"
+    export BEVY_ASSET_ROOT="$out"
+fi
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+export ALSA_CONFIG_PATH="$out/alsa.conf"
+echo 'pcm.!default { type null }' > "$ALSA_CONFIG_PATH"
+cat > "$out/launch" <<'LAUNCH'
+set -eu
+binary=$(realpath -e "$1")
+shift
+cd "$out"
+exec "$binary" "$@"
+LAUNCH
+xvfb-run -a -e "$out/xvfb.log" -s '-screen 0 1600x900x24' \
+    timeout -k 5s 90s bash -euo pipefail -s -- "${args[@]}" <<'TEST' || { tail -35 "$out/game.log" >&2; exit 1; }
+cargo run --config "target.'cfg(unix)'.runner = 'bash $out/launch'" -- "$@" > "$out/game.log" 2>&1 &
+game=$!
+cd "$out"
+trap 'kill "$game" 2>/dev/null || true; wait "$game" || true' EXIT
+
+wait_for_state() {
+    until [[ $(grep -c "^Playtest $1$" game.log || true) -ge ${2:-1} ]]; do
+        if grep -Eq "ERROR|panicked at" game.log; then exit 1; fi
+        kill -0 "$game"
+        sleep 0.1
+    done
+}
+
+capture() {
+    sleep 1
+    import -window "$window" "$1.png"
+    [[ $(identify -format %k "$1.png") -gt 1 ]] || { echo "Blank frame: $1" >&2; exit 1; }
+}
+
+if (( $# )); then
+    wait_for_state "Game Ingame"
+else
+    wait_for_state "MainMenu None"
+fi
+window=$(xdotool search --onlyvisible --limit 1 --pid "$game")
+xdotool windowfocus --sync "$window"
+capture initial
+if [[ -n $actions ]]; then
+    source "$actions"
+elif (( $# )); then
+    xdotool key Escape
+    wait_for_state "Game Pause"
+    capture paused
+    xdotool key Escape
+    wait_for_state "Game Ingame" 2
+    capture resumed
+fi
+kill -0 "$game"
+TEST
+cd "$out"
+if grep -E 'ERROR|panicked at|Missing world.glb asset' game.log >&2; then
+    exit 1
+fi
+grep '^Playtest ' game.log

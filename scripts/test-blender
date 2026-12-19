@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=$(mktemp -d /tmp/pinball-blender.XXXXXXXX)
+echo "Blender artifacts: $out"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+export PINBALL_WORLD_GLB="$out/world.glb"
+scripts=()
+for script in "$@"; do
+    script=$(realpath -e "$script")
+    scripts+=(--python "$script")
+done
+timeout -k 5s 180s blender --background --factory-startup --disable-autoexec \
+    assets/models/pinball_world_1.blend --python-exit-code 1 "${scripts[@]}" \
+    --python src/blender_scripts/bpy_export_all_gltf.py \
+    --python-expr '
+import bpy, os
+bpy.ops.wm.read_factory_settings(use_empty=True)
+if "FINISHED" not in bpy.ops.import_scene.gltf(filepath=os.environ["PINBALL_WORLD_GLB"]):
+    raise RuntimeError("GLB import failed")
+meshes = [m for m in bpy.data.meshes if m.polygons]
+if not meshes:
+    raise RuntimeError("No mesh geometry in exported world")
+print(f"Verified {len(meshes)} meshes after GLB import")
+' > "$out/blender.log" 2>&1 || { tail -40 "$out/blender.log" >&2; exit 1; }
+grep 'Verified .* meshes after GLB import' "$out/blender.log"

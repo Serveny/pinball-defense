@@ -89,6 +89,13 @@ fn main() {
         .run();
 }
 
+#[cfg(debug_assertions)]
+fn report_playtest_state(app: Res<State<AppState>>, game: Res<State<game::GameState>>) {
+    if app.is_changed() || game.is_changed() {
+        println!("Playtest {:?} {:?}", app.get(), game.get());
+    }
+}
+
 fn toggle_fullscreen(
     keys: Res<ButtonInput<KeyCode>>,
     mut g_sett: ResMut<GraphicsSettings>,
@@ -107,6 +114,10 @@ fn toggle_fullscreen(
 
 #[cfg(debug_assertions)]
 fn add_debug_plugins(app: &mut App) {
+    if std::env::var_os("PINBALL_PLAYTEST").is_some() {
+        app.add_systems(Update, report_playtest_state);
+    }
+
     app.add_plugins((
         EguiPlugin::default(),
         WorldInspectorPlugin::new().run_if(|config_store: Res<GizmoConfigStore>| {

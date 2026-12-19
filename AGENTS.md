@@ -14,8 +14,9 @@ Pinball-Defense is a hybrid **Pinball + Tower Defense** game.
 
 ### Development
 
-- For any Blender task, connect via the project MCP server `blender` (stdio → `blender-mcp` → TCP → Blender add-on on port 9876). Blender must be running with the MCP add-on enabled; if no tools answer, ask the user to start the add-on before falling back to headless `blender --background --python` scripts.
-- Run: `cargo run`
+- Agent tests must run headlessly. Never open a visible window, request desktop control or capture the user's screen. If a dependency is missing, fix the headless setup or report the blocker. Only use an interactive session when the user explicitly requests one.
+- Game tests on Linux use `scripts/test-game [scene.ron]` or `scripts/test-game --menu`. Keep automated input and screenshots inside the private Xvfb session. Reserve plain `cargo run` for manual use.
+- Blender tests use `scripts/test-blender [generator.py ...]`. For Blender MCP inspection use only the background `*_for_cli` tools with an explicit project file. For other automation use `blender --background --factory-startup --disable-autoexec ... --python-exit-code 1 --python ...`. Do not attach to the live editor or ask the user to start the add-on for tests.
 - Lint: `cargo clippy`
 - For in-game previews and visual/gameplay verification, load the `playtest` skill (`.agents/skills/playtest/SKILL.md`). It uses reproducible savegame scenes, GPU logs and screenshots; a Microwave example is included.
 - Re-export assets: run Blender scripts in `src/blender_scripts` (e.g. `bpy_export_all_gltf.py`, `bpy_export_mesh_as_polyline.py`)
