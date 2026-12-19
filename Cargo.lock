@@ -713,28 +713,27 @@ dependencies = [
 
 [[package]]
 name = "bevy_asset_loader"
-version = "0.28.0"
+version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "555cc6a361d4434686c6228dbeb59ae49db0579484ee9cd52b5be54b5adfb298"
+checksum = "93ef3bd794ad3e3df74006f0b8b95222d706695239ab52af117907e94e30fec8"
 dependencies = [
  "anyhow",
  "bevy_app",
  "bevy_asset",
  "bevy_asset_loader_derive",
  "bevy_ecs",
- "bevy_log",
  "bevy_platform",
  "bevy_reflect",
  "bevy_state",
- "bevy_utils",
  "path-slash",
+ "tracing",
 ]
 
 [[package]]
 name = "bevy_asset_loader_derive"
-version = "0.28.0"
+version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fa07b0887d3896f44816c578ad7afaee03c8c7a8ac8e95dcbc3a4fca18244d2"
+checksum = "3a347748f6101d0bede71e82d4b01605eb14c9ac10fbf8958dd680ad0e33f4cb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5470,9 +5469,9 @@ checksum = "019b4b213425016d7d84a153c4c73afb0946fbb4840e4eece7ba8848b9d6da22"
 
 [[package]]
 name = "rand"
-version = "0.10.3"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
