@@ -1,19 +1,12 @@
 use super::enemy::Enemy;
 use super::health::ChangeHealthEvent;
 use super::tower::{SpawnTowerEvent, TowerUpgradedEvent};
-use super::{EventState, GameState};
+use super::{GameState, events_active};
 use crate::prelude::*;
 
-pub struct StatsPlugin;
-
-impl Plugin for StatsPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(OnEnter(GameState::Init), init_stats)
-            .add_systems(
-                Update,
-                track_stats_system.run_if(in_state(EventState::Active)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.add_systems(OnEnter(GameState::Init), init_stats)
+        .add_systems(Update, track_stats_system.run_if(events_active));
 }
 
 #[derive(Resource, Default)]

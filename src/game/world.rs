@@ -1,12 +1,10 @@
 use super::events::collision::GameLayer;
 
 use super::analog_counter;
-use super::level::{LevelCounterId, PointCounterId};
 use super::light::LevelUpLamp;
 use super::light::spawn_lamp;
 use super::pinball_menu::pinball_menu_glass;
 use super::player_life::spawn_life_bar;
-use super::road::spawn_road;
 use super::tower::foundation;
 use crate::assets::PinballDefenseGltfAssets;
 use crate::generated::world_1::colliders;
@@ -36,13 +34,8 @@ pub fn spawn_pinball_world(
         Visibility::default(),
     ))
     .with_children(|p| {
-        // World mesh
-        p.spawn((
-            Mesh3d(assets.world_1.clone()),
-            MeshMaterial3d(assets.world_1_material.clone()),
-        ));
-
-        // Map colliders
+        p.spawn(part("World", &assets.world_1, &assets.world_1_material));
+        p.spawn(part("Road", &assets.road_mesh, &assets.road_material));
         p.spawn((
             Name::new("World Frame Collider"),
             WorldFrame,
@@ -60,21 +53,13 @@ pub fn spawn_pinball_world(
             }
         });
 
-        // Ball starter
-        let bs_pos = Vec3::new(1.289, 0.67, -0.018);
-        super::ball_starter::spawn(p, bs_pos, assets);
-
-        // Flipper left
-        let f_left_pos = Transform::from_xyz(0.83, -0.32, -0.043);
-        super::flipper::spawn_left(f_left_pos, p, assets);
-
-        // Flipper right
-        let f_right_pos = Transform::from_xyz(0.83, 0.246, -0.043);
-        super::flipper::spawn_right(f_right_pos, p, assets);
-
-        spawn_build_marks(p, assets);
+        super::ball_starter::spawn(p, assets);
+        super::flipper::spawn(p, assets);
+        analog_counter::spawn(p, assets);
+        for (i, pos) in TOWER_POSIS.into_iter().enumerate() {
+            p.spawn(foundation::build_mark(assets, pos, i));
+        }
         super::extra::spawn_fields(p, &g_sett, EXTRA_FIELD_POSIS);
-        spawn_road(p, assets);
 
         let life_bar_trans = Transform {
             translation: Vec3::new(1.15, -0.035, -0.05),
@@ -83,16 +68,6 @@ pub fn spawn_pinball_world(
         };
         spawn_life_bar(p, life_bar_trans);
         p.spawn(pinball_menu_glass(assets, &mut mats));
-        let pc = analog_counter::spawn_10_digit(p, assets, Vec3::new(0.98, -0.563_958, 0.01), None);
-        p.commands_mut().insert_resource(PointCounterId(pc));
-        let lc = analog_counter::spawn_2_digit(
-            p,
-            assets,
-            Transform::from_xyz(0.98, 0.41, 0.01),
-            None,
-            &assets.level_sign_material,
-        );
-        p.commands_mut().insert_resource(LevelCounterId(lc));
         let level_lamp_pos = Vec3::new(1., 0.31, 0.06);
         spawn_lamp(
             p,
@@ -134,9 +109,3 @@ const EXTRA_FIELD_POSIS: [Vec3; 4] = [
     Vec3::new(-1.1, -0.55, -0.048),
     Vec3::new(-0.1, -0.57, -0.048),
 ];
-
-fn spawn_build_marks(spawner: &mut ChildSpawnerCommands, assets: &PinballDefenseGltfAssets) {
-    for (i, pos) in TOWER_POSIS.iter().enumerate() {
-        spawner.spawn(foundation::build_mark(assets, *pos, i));
-    }
-}

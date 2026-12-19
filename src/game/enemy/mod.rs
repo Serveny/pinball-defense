@@ -1,72 +1,49 @@
-use self::step::Step;
-use self::walk::{RoadEndReachedEvent, WALK_SPEED, on_road_end_reached_system, walk_system};
-use super::audio::SoundEvent;
-use super::ball::PinBall;
-use super::events::collision::GameLayer;
-use super::extra::{ActiveEffects, ExtraFieldKind};
-use super::health::{ChangeHealthEvent, Health, HealthEmptyEvent};
-use super::level::{BallCollisionPoints, LevelHub, PointsEvent, PointsKind};
-use super::{EventState, IngameTime, ui};
-use crate::game::GameState;
-use crate::game::ball::CollisionWithBallEvent;
-use crate::game::world::QueryWorld;
+use self::{
+    step::Step,
+    walk::{WALK_SPEED, walk_system},
+};
+use super::{
+    GameState, IngameTime,
+    audio::SoundEvent,
+    ball::{CollisionWithBallEvent, PinBall},
+    events::collision::GameLayer,
+    events_active,
+    extra::ActiveEffects,
+    health::{ChangeHealthEvent, Health},
+    level::{BallCollisionPoints, LevelHub, PointsEvent, PointsKind},
+    world::QueryWorld,
+};
 use crate::generated::world_1::road_points::ROAD_POINTS;
 use crate::prelude::*;
 use bevy::shape::{Cone, Cylinder, Sphere};
 use moonshine_save::prelude::Save;
-use std::time::Duration;
 
 mod animation;
-mod explosion;
-mod smoke;
+mod fx;
 mod step;
 mod walk;
 
-pub(crate) use walk::recover_speed_system;
-
-pub struct EnemyPlugin;
-
-impl Plugin for EnemyPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_plugins(animation::EnemyAnimationPlugin)
-            .add_message::<SpawnEnemyEvent>()
-            .add_message::<RoadEndReachedEvent>()
-            .add_message::<OnEnemyDespawnEvent>()
-            .register_type::<Enemy>()
-            .register_type::<step::Step>()
-            .init_resource::<smoke::EnemySmokeAssets>()
-            .init_resource::<explosion::ExplosionAssets>()
-            .add_systems(
-                Update,
-                (
-                    smoke::spawn_smoke_system,
-                    explosion::despawn_explosion_system,
-                )
-                    .run_if(in_state(GameState::Ingame)),
+pub fn plugin(app: &mut App) {
+    app.add_plugins(animation::plugin)
+        .add_message::<SpawnEnemyEvent>()
+        .register_type::<Enemy>()
+        .register_type::<step::Step>()
+        .init_resource::<fx::EnemyFxAssets>()
+        .add_systems(
+            Update,
+            (
+                on_health_empty_system,
+                reattach_enemies_system,
+                walk_system,
+                walk::recover_speed_system,
+                fx::despawn_explosion_system,
             )
-            .add_systems(
-                Update,
-                reattach_enemies_system.run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (walk_system, recover_speed_system).run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                freeze_tint_system.run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (
-                    on_pinball_hit_system,
-                    on_spawn_system,
-                    on_health_empty_system,
-                    on_road_end_reached_system,
-                )
-                    .run_if(in_state(EventState::Active)),
-            );
-    }
+                .run_if(in_state(GameState::Ingame)),
+        )
+        .add_systems(
+            Update,
+            (on_pinball_hit_system, on_spawn_system).run_if(events_active),
+        );
 }
 
 #[derive(Component, Reflect)]
@@ -90,7 +67,7 @@ pub enum EnemyKind {
 }
 
 impl EnemyKind {
-    pub fn speed_factor(self) -> f32 {
+    fn speed_factor(self) -> f32 {
         match self {
             Self::Normal => 1.,
             Self::Tank => 0.5,
@@ -98,7 +75,7 @@ impl EnemyKind {
         }
     }
 
-    pub fn health_factor(self) -> f32 {
+    fn health_factor(self) -> f32 {
         match self {
             Self::Normal => 1.,
             Self::Tank => 3.,
@@ -119,23 +96,6 @@ impl Enemy {
         }
     }
 
-    pub fn kind(&self) -> EnemyKind {
-        self.kind
-    }
-
-    pub fn walk(&mut self, current_pos: Vec3, dur: Duration) -> Option<Vec3> {
-        let distance = dur.as_secs_f32() * self.current_speed;
-        let mut new_pos = self.step.walk(current_pos, distance);
-        if self.step.is_reached_point() {
-            if self.step.is_reached_road_end() {
-                return None;
-            }
-            self.step = self.step.next();
-            new_pos = self.step.start_pos();
-        }
-        Some(new_pos)
-    }
-
     pub fn slow_down(&mut self, factor: f32) {
         self.current_speed = self.speed * factor;
     }
@@ -152,29 +112,22 @@ fn on_spawn_system(
     mut evr: MessageReader<SpawnEnemyEvent>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    q_pqw: QueryWorld,
+    q_world: QueryWorld,
 ) {
     for ev in evr.read() {
-        let mut enemy_id: Option<Entity> = None;
-        let Ok(world) = q_pqw.single() else {
+        let Ok(world) = q_world.single() else {
             warn!("[enemy spawn] no world");
             return;
         };
-        cmds.entity(world).with_children(|spawner| {
-            enemy_id = Some(
-                spawner
-                    .spawn(enemy(&mut meshes, &mut mats, ev.wave, ev.kind))
-                    .id(),
-            );
-        });
-        if let Some(enemy_id) = enemy_id {
-            ui::progress_bar::spawn(&mut cmds, enemy_id, 1.);
-        }
+        cmds.spawn((
+            ChildOf(world),
+            enemy_view_bundle(&mut meshes, &mut mats, ev.wave, ev.kind),
+            Enemy::new(ev.wave, ev.kind),
+            Health::new(enemy_base_health(ev.wave) * ev.kind.health_factor()),
+            Transform::from_translation(ROAD_POINTS[0]),
+        ));
     }
 }
-
-#[derive(Component)]
-pub struct LastDamager(pub Option<Entity>);
 
 fn enemy_color(wave: usize) -> Color {
     let t = (wave as f32 / 100.).min(1.);
@@ -183,13 +136,10 @@ fn enemy_color(wave: usize) -> Color {
     Color::hsl(hue, 0.9, lightness)
 }
 
-fn difficulty_sat(wave: usize) -> f32 {
+fn enemy_base_health(wave: usize) -> f32 {
     let w = wave as f32;
-    w + 0.15 * (w - 18.).max(0.).powf(1.8)
-}
-
-pub(crate) fn enemy_base_health(wave: usize) -> f32 {
-    100. * (1. + difficulty_sat(wave) * 0.5)
+    let difficulty = w + 0.15 * (w - 18.).max(0.).powf(1.8);
+    100. * (1. + difficulty * 0.5)
 }
 
 fn enemy_view_bundle(
@@ -199,16 +149,21 @@ fn enemy_view_bundle(
     kind: EnemyKind,
 ) -> impl Bundle {
     let color = enemy_color(wave);
+    let radius = match kind {
+        EnemyKind::Normal => 0.03,
+        EnemyKind::Tank => 0.036,
+        EnemyKind::Speeder => 0.021,
+    };
     (
         Name::new("Enemy"),
         Mesh3d(meshes.add(match kind {
-            EnemyKind::Normal => Mesh::from(Sphere { radius: 0.03 }),
+            EnemyKind::Normal => Mesh::from(Sphere { radius }),
             EnemyKind::Tank => Mesh::from(Cylinder {
-                radius: 0.036,
+                radius,
                 half_height: 0.018,
             }),
             EnemyKind::Speeder => Mesh::from(Cone {
-                radius: 0.021,
+                radius,
                 height: 0.05,
             }),
         })),
@@ -221,43 +176,16 @@ fn enemy_view_bundle(
         })),
         Sensor,
         RigidBody::Kinematic,
-        Collider::circle(match kind {
-            EnemyKind::Normal => 0.03,
-            EnemyKind::Tank => 0.036,
-            EnemyKind::Speeder => 0.021,
-        }),
+        Collider::circle(radius),
         CollisionEventsEnabled,
         DebugRender::default().with_collider_color(color),
         CollisionLayers::new(GameLayer::Enemy, [GameLayer::Ball, GameLayer::Tower]),
         BallCollisionPoints(15),
-        BallSlowDown(match kind {
-            EnemyKind::Tank => TANK_SLOW_DOWN,
-            _ => 1.,
-        }),
+        animation::OriginalColor(color),
         Restitution {
             coefficient: 2.,
             combine_rule: CoefficientCombine::Multiply,
         },
-    )
-}
-
-const TANK_SLOW_DOWN: f32 = 0.9;
-
-#[derive(Component)]
-pub struct BallSlowDown(pub f32);
-
-fn enemy(
-    meshes: &mut Assets<Mesh>,
-    mats: &mut Assets<StandardMaterial>,
-    wave: usize,
-    kind: EnemyKind,
-) -> impl Bundle {
-    (
-        enemy_view_bundle(meshes, mats, wave, kind),
-        Enemy::new(wave, kind),
-        Health::new(enemy_base_health(wave) * kind.health_factor()),
-        LastDamager(None),
-        Transform::from_translation(ROAD_POINTS[0]),
     )
 }
 
@@ -270,13 +198,10 @@ fn reattach_enemies_system(
 ) {
     let Ok(world) = q_world.single() else { return };
     for (enemy_id, enemy) in q_enemies.iter() {
-        cmds.entity(enemy_id).insert(enemy_view_bundle(
-            &mut meshes,
-            &mut mats,
-            enemy.wave,
-            enemy.kind(),
+        cmds.entity(enemy_id).insert((
+            ChildOf(world),
+            enemy_view_bundle(&mut meshes, &mut mats, enemy.wave, enemy.kind),
         ));
-        cmds.entity(world).add_child(enemy_id);
     }
 }
 
@@ -285,25 +210,24 @@ fn on_pinball_hit_system(
     mut sound_ev: MessageWriter<SoundEvent>,
     mut health_ev: MessageWriter<ChangeHealthEvent>,
     mut q_ball: Query<&mut LinearVelocity, With<PinBall>>,
-    q_enemy: Query<(&Enemy, &BallSlowDown, &Health), With<Enemy>>,
+    q_enemy: Query<(&Enemy, &Health)>,
     effects: Res<ActiveEffects>,
     ig_time: Res<IngameTime>,
     level: Res<LevelHub>,
 ) {
     for CollisionWithBallEvent(ball_id, id) in evr.read() {
-        let Ok((_, slow_down, health)) = q_enemy.get(*id) else {
+        let Ok((enemy, health)) = q_enemy.get(*id) else {
             continue;
         };
         log!("😵 Pinball hits enemy {:?}", *id);
         health_ev.write(ChangeHealthEvent::new(
             *id,
             super::extra::effects::ball_damage(&effects, **ig_time, health.max(), level.level()),
-            None,
         ));
-        if slow_down.0 < 1.
+        if enemy.kind == EnemyKind::Tank
             && let Ok(mut vel) = q_ball.get_mut(*ball_id)
         {
-            **vel *= slow_down.0;
+            **vel *= 0.9;
         }
         sound_ev.write(SoundEvent::BallHitsEnemy);
     }
@@ -311,43 +235,17 @@ fn on_pinball_hit_system(
 
 const FREEZE_TINT: Color = Color::srgb(0.6, 0.8, 1.);
 
-fn freeze_tint_system(
-    effects: Res<ActiveEffects>,
-    ig_time: Res<IngameTime>,
-    mut q_enemy: Query<(&Enemy, &MeshMaterial3d<StandardMaterial>)>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
-) {
-    let frozen = effects.is_active(**ig_time, ExtraFieldKind::SlowDown);
-    for (enemy, mesh_material) in q_enemy.iter_mut() {
-        let Some(mut mat) = mats.get_mut(&mesh_material.0) else {
-            continue;
-        };
-        mat.base_color = if frozen {
-            FREEZE_TINT
-        } else {
-            enemy_color(enemy.wave)
-        };
-    }
-}
-
-#[derive(Message)]
-pub struct OnEnemyDespawnEvent(pub Entity);
-
 pub(super) fn on_health_empty_system(
     mut cmds: Commands,
-    mut evr: MessageReader<HealthEmptyEvent>,
-    mut despawn_ev: MessageWriter<OnEnemyDespawnEvent>,
     mut points_ev: MessageWriter<PointsEvent>,
-    explosion_assets: Res<explosion::ExplosionAssets>,
-    q_enemy: Query<(&Transform, &Enemy)>,
+    fx_assets: Res<fx::EnemyFxAssets>,
+    enemies: Query<(Entity, &Transform, &Enemy, &Health), Changed<Health>>,
 ) {
-    for ev in evr.read() {
-        if let Ok((tf, enemy)) = q_enemy.get(ev.0) {
-            let pos = tf.translation;
-            explosion::spawn_explosion(&mut cmds, &explosion_assets, pos, enemy.kind());
-            cmds.entity(ev.0).try_despawn();
-            despawn_ev.write(OnEnemyDespawnEvent(ev.0));
-            points_ev.write(PointsEvent::new(PointsKind::EnemyDied, pos));
+    for (id, tf, enemy, health) in &enemies {
+        if health.is_empty() {
+            fx::spawn_explosion(&mut cmds, &fx_assets, tf.translation, enemy.kind);
+            cmds.entity(id).try_despawn();
+            points_ev.write(PointsEvent::new(PointsKind::EnemyDied, tf.translation));
         }
     }
 }

@@ -1,32 +1,16 @@
-use super::{EventState, GameState};
+use super::{GameState, events_active};
 use crate::game::ball::CollisionWithBallEvent;
-use crate::game::pinball_menu::PinballMenuOnSetSelectedEvent;
+use crate::game::pinball_menu::SelectedFoundation;
 use crate::prelude::*;
 use crate::settings::GraphicsSettings;
 use bevy::color::palettes::css::ANTIQUE_WHITE;
 
-pub struct LightPlugin;
-
-impl Plugin for LightPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (
-                flash_light_system,
-                fade_out_point_light_system,
-                fade_out_spot_light_system,
-            )
-                .run_if(in_state(GameState::Ingame)),
-        )
-        .add_systems(
-            Update,
-            (
-                on_contact_light_on_system,
-                on_add_flashlight_system.after(fade_out_point_light_system),
-            )
-                .run_if(in_state(EventState::Active)),
-        );
-    }
+pub fn plugin(app: &mut App) {
+    app.add_systems(
+        Update,
+        (flash_light_system, fade_out).run_if(in_state(GameState::Ingame)),
+    )
+    .add_systems(Update, light_contacts.after(fade_out).run_if(events_active));
 }
 
 #[derive(Component)]
@@ -49,50 +33,55 @@ pub(super) fn contact_light_bundle(g_sett: &GraphicsSettings, color: Color) -> i
         Transform::from_xyz(0., 0., 0.005),
         Visibility::Hidden,
         ContactLight,
-        FadeOutLight,
     )
-}
-
-fn on_contact_light_on_system(
-    mut evr: MessageReader<CollisionWithBallEvent>,
-    mut q_light: QueryContactLight,
-    q_light_on_coll: Query<Entity, With<LightOnCollision>>,
-) {
-    for CollisionWithBallEvent(_, id) in evr.read() {
-        if q_light_on_coll.contains(*id) {
-            light_on_by_parent(*id, &mut q_light);
-        }
-    }
-}
-
-fn light_on_by_parent(parent_id: Entity, q_light: &mut QueryContactLight) {
-    if let Some((_, mut visi, mut light)) = q_light
-        .iter_mut()
-        .find(|(child_of, _, _)| parent_id == child_of.parent())
-    {
-        *visi = Visibility::Inherited;
-        light.intensity = LIGHT_INTENSITY;
-    }
 }
 
 #[derive(Component)]
 pub(super) struct FlashLight;
 
-fn on_add_flashlight_system(
+#[derive(Component)]
+pub(super) struct LightOnCollision;
+
+const LIGHT_INTENSITY: f32 = 48000.;
+
+fn light_contacts(
     mut cmds: Commands,
-    mut evr: MessageReader<PinballMenuOnSetSelectedEvent>,
-    mut q_light: Query<(&mut Visibility, &ChildOf, Entity), With<ContactLight>>,
+    mut hits: MessageReader<CollisionWithBallEvent>,
+    selected: Query<Entity, Added<SelectedFoundation>>,
+    owners: Query<&Children, With<LightOnCollision>>,
+    mut lights: Query<
+        (&mut Visibility, &mut PointLight),
+        (With<ContactLight>, Without<FlashLight>),
+    >,
 ) {
-    for ev in evr.read() {
-        let Some((mut visi, _, light_id)) = q_light
-            .iter_mut()
-            .find(|(_, child_of, _)| child_of.parent() == ev.0)
-        else {
+    let contacts = hits.read().map(|hit| (hit.1, false));
+    for (id, flash) in contacts.chain(selected.iter().map(|id| (id, true))) {
+        let Ok(children) = owners.get(id) else {
             continue;
         };
+        for child in children.iter() {
+            if let Ok((mut visibility, mut light)) = lights.get_mut(child) {
+                *visibility = Visibility::Inherited;
+                light.intensity = LIGHT_INTENSITY;
+                if flash {
+                    cmds.entity(child).insert(FlashLight);
+                }
+            }
+        }
+    }
+}
 
-        cmds.entity(light_id).insert(FlashLight);
-        *visi = Visibility::Inherited;
+fn fade_out(
+    lights: Query<(&mut Visibility, &mut PointLight), (With<ContactLight>, Without<FlashLight>)>,
+    time: Res<Time>,
+) {
+    for (mut visibility, mut light) in lights {
+        if *visibility != Visibility::Hidden {
+            light.intensity = (light.intensity - time.delta_secs() * LIGHT_INTENSITY).max(0.);
+            if light.intensity == 0. {
+                *visibility = Visibility::Hidden;
+            }
+        }
     }
 }
 
@@ -101,62 +90,6 @@ fn flash_light_system(mut q_light: Query<&mut PointLight, With<FlashLight>>, tim
         light.intensity = ((time.elapsed_secs() * 16.).sin() + 1.) * LIGHT_INTENSITY * 0.5;
     }
 }
-
-pub(super) fn disable_flash_light(
-    cmds: &mut Commands,
-    q_light: &mut Query<(Entity, &ChildOf, &mut Visibility), With<FlashLight>>,
-    parent_id: Entity,
-) {
-    let Some((entity, _, mut visi)) = q_light
-        .iter_mut()
-        .find(|(_, child_of, _)| child_of.parent() == parent_id)
-    else {
-        return;
-    };
-    log!("Disable flashlight for {:?}", parent_id);
-    *visi = Visibility::Hidden;
-    cmds.entity(entity).remove::<FlashLight>();
-}
-
-#[derive(Component)]
-pub(super) struct LightOnCollision;
-
-const LIGHT_INTENSITY: f32 = 48000.;
-
-type QueryContactLight<'w, 's, 'a> = Query<
-    'w,
-    's,
-    (&'a ChildOf, &'a mut Visibility, &'a mut PointLight),
-    (With<ContactLight>, Without<FlashLight>),
->;
-
-#[derive(Component)]
-pub(super) struct FadeOutLight;
-
-macro_rules! fade_out_light_system {
-    ($name:ident, $light:ty) => {
-        fn $name(
-            mut q_light: Query<
-                (&mut Visibility, &mut $light),
-                (With<FadeOutLight>, Without<FlashLight>),
-            >,
-            time: Res<Time>,
-        ) {
-            for (mut visi, mut light) in q_light.iter_mut() {
-                if *visi != Visibility::Hidden {
-                    light.intensity -= time.delta_secs() * LIGHT_INTENSITY;
-                    if light.intensity <= 0. {
-                        light.intensity = 0.;
-                        *visi = Visibility::Hidden;
-                    }
-                }
-            }
-        }
-    };
-}
-
-fade_out_light_system!(fade_out_point_light_system, PointLight);
-fade_out_light_system!(fade_out_spot_light_system, SpotLight);
 
 #[derive(Component)]
 pub(super) struct SightRadiusLight;
@@ -180,9 +113,6 @@ pub(super) fn sight_radius_light(range: f32) -> impl Bundle {
     )
 }
 
-#[derive(Component)]
-pub struct Lamp;
-
 pub fn spawn_lamp(
     p: &mut ChildSpawnerCommands,
     mats: &mut Assets<StandardMaterial>,
@@ -192,7 +122,7 @@ pub fn spawn_lamp(
     color: Color,
     light_comp: impl Component,
 ) {
-    p.spawn((Name::new("Lamp"), Lamp, spatial_from_pos(pos)))
+    p.spawn((Name::new("Lamp"), spatial_from_pos(pos)))
         .with_children(|p| {
             p.spawn((
                 Mesh3d(assets.lamp_bulb.clone()),

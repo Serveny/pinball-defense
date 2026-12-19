@@ -1,35 +1,15 @@
-use super::health::{Health, HealthEmptyEvent, HealthRecovery};
+use super::GameState;
+use super::health::{Health, HealthRecovery};
 use super::world::QueryWorld;
-use super::{EventState, GameState};
 use crate::prelude::*;
 use moonshine_save::prelude::Save;
 
-pub struct PlayerLifePlugin;
-
-impl Plugin for PlayerLifePlugin {
-    fn build(&self, app: &mut App) {
-        app.register_type::<LifeBar>()
-            .init_resource::<GameOverDelay>()
-            .add_systems(
-                Update,
-                reattach_life_bar_system.run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (on_game_over_system).run_if(in_state(EventState::Active)),
-            )
-            .add_systems(
-                Update,
-                delayed_game_over_system.run_if(in_state(GameState::Ingame)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.register_type::<LifeBar>().add_systems(
+        Update,
+        (reattach_life_bar_system, game_over).run_if(in_state(GameState::Ingame)),
+    );
 }
-
-// Life bar animates at 0.5/s in progress::scale_system, so a full bar needs 2s to drain
-const GAME_OVER_ANIMATION_SECS: f32 = 2.0;
-
-#[derive(Resource, Default, Deref, DerefMut)]
-pub(crate) struct GameOverDelay(Option<f32>);
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
@@ -72,33 +52,20 @@ fn reattach_life_bar_system(
     }
 }
 
-fn on_game_over_system(
-    mut evr: MessageReader<HealthEmptyEvent>,
-    mut game_over_delay: ResMut<GameOverDelay>,
-    q_life_bar: Query<Entity, With<LifeBar>>,
-) {
-    for ev in evr.read() {
-        if q_life_bar.contains(ev.0) {
-            println!("Game Over");
-            **game_over_delay = Some(GAME_OVER_ANIMATION_SECS);
-        }
-    }
-}
-
-fn delayed_game_over_system(
+fn game_over(
+    health: Single<Ref<Health>, With<LifeBar>>,
     time: Res<Time>,
-    mut game_over_delay: ResMut<GameOverDelay>,
-    mut game_state: ResMut<NextState<GameState>>,
-    mut ev_state: ResMut<NextState<EventState>>,
+    mut remaining: Local<f32>,
+    mut state: ResMut<NextState<GameState>>,
 ) {
-    let Some(remaining) = **game_over_delay else {
+    if !health.is_empty() {
         return;
-    };
-    let remaining = remaining - time.delta_secs();
-    **game_over_delay = Some(remaining);
-    if remaining <= 0. {
-        **game_over_delay = None;
-        game_state.set(GameState::GameOver);
-        ev_state.set(EventState::Inactive);
+    }
+    if health.is_changed() {
+        *remaining = 2.;
+    }
+    *remaining -= time.delta_secs();
+    if *remaining <= 0. {
+        state.set(GameState::GameOver);
     }
 }

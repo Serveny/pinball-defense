@@ -1,12 +1,11 @@
 use super::project_3d_to_2d_screen;
 use crate::game::camera::PinballCamera;
 use crate::game::level::PointsEvent;
-use crate::game::tower::TowerType;
-use crate::game::tower::{Tower, TowerUpgradedEvent, level_numeral};
+use crate::game::tower::{Tower, TowerType, TowerUpgradedEvent, level_numeral};
 use crate::game::unlock::TowerUnlockedEvent;
+use crate::menu::tools::label;
 use crate::prelude::*;
 use crate::utils::GameColor;
-use bevy::text::{FontSize, FontSource};
 
 const FLOAT_DURATION_SECS: f32 = 1.2;
 const RISE_PX: f32 = 40.;
@@ -18,36 +17,27 @@ pub struct FloatingPoints {
     offset: Vec2,
 }
 
-impl FloatingPoints {
-    fn new(world_pos: Vec3, secs: f32, offset: Vec2) -> Self {
-        Self {
+fn floating(world_pos: Vec3, secs: f32, width: Val, top: f32) -> impl Bundle {
+    let left = if let Val::Px(px) = width {
+        -px * 0.5
+    } else {
+        0.
+    };
+    (
+        FloatingPoints {
             world_pos,
             timer: Timer::from_seconds(secs, TimerMode::Once),
-            offset,
-        }
-    }
-}
-
-fn label(assets: &PinballDefenseAssets, text: String, size: f32, color: Color) -> impl Bundle {
-    (
-        Text(text),
-        TextLayout::justify(Justify::Center),
-        TextFont {
-            font: FontSource::Handle(assets.menu_font.clone()),
-            font_size: FontSize::Px(size),
+            offset: Vec2::new(left, top),
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            width,
             ..default()
         },
-        TextColor(color),
+        DespawnOnExit(crate::AppState::Game),
+        TextLayout::justify(Justify::Center),
         Pickable::IGNORE,
     )
-}
-
-fn absolute_node(width: Val) -> Node {
-    Node {
-        position_type: PositionType::Absolute,
-        width,
-        ..default()
-    }
 }
 
 pub(crate) fn spawn_tower_build(
@@ -56,18 +46,13 @@ pub(crate) fn spawn_tower_build(
     tower_type: TowerType,
     assets: &PinballDefenseAssets,
 ) {
-    let name = match tower_type {
-        TowerType::Gun => "Gun",
-        TowerType::Tesla => "Tesla",
-        TowerType::Microwave => "Microwave",
-    };
-    cmds.spawn((
-        Name::new("Tower Build Label"),
-        FloatingPoints::new(pos, 2., Vec2::new(-110., -48.)),
-        absolute_node(Val::Px(220.)),
-        label(assets, format!("New {name} Tower"), 22., Color::WHITE),
-        TextShadow::default(),
-    ));
+    let title = format!("New {tower_type:?} Tower");
+    cmds.spawn_scene(label(assets, title, 22., Color::WHITE))
+        .insert((
+            Name::new("Tower Build Label"),
+            floating(pos, 2., Val::Px(220.), -48.),
+            TextShadow::default(),
+        ));
 }
 
 pub(super) fn spawn_system(
@@ -78,10 +63,14 @@ pub(super) fn spawn_system(
     towers: Query<&GlobalTransform, With<Tower>>,
     assets: Res<PinballDefenseAssets>,
 ) {
+    let mut show = |pos, text: String, color, duration| {
+        cmds.spawn_scene(label(&assets, text, 32., color)).insert((
+            Name::new("Floating Text"),
+            floating(pos, duration, Val::Auto, 0.),
+        ));
+    };
     for ev in evr.read() {
-        spawn_text(
-            &mut cmds,
-            &assets,
+        show(
             ev.pos,
             format!("+{}", ev.points),
             GameColor::GOLD,
@@ -94,41 +83,25 @@ pub(super) fn spawn_system(
             TowerType::Microwave => ("MICROWAVE TOWER UNLOCKED", Color::srgb_u8(245, 110, 90)),
             TowerType::Gun => continue,
         };
-        spawn_text(&mut cmds, &assets, *pos, text.into(), color, 2.);
+        show(*pos, text.into(), color, 2.);
     }
     for TowerUpgradedEvent(tower, level) in upgrades.read() {
         let Ok(transform) = towers.get(*tower) else {
             continue;
         };
-        cmds.spawn((
-            Name::new("Tower Level Hint"),
-            FloatingPoints::new(
-                transform.translation(),
-                FLOAT_DURATION_SECS * 2.,
-                Vec2::new(-48., -56.),
-            ),
-            absolute_node(Val::Px(96.)),
-            label(&assets, level_numeral(*level).into(), 27., Color::WHITE),
-            TextShadow::default(),
-            GlobalZIndex(2),
-        ));
+        cmds.spawn_scene(label(&assets, level_numeral(*level), 27., Color::WHITE))
+            .insert((
+                Name::new("Tower Level Hint"),
+                floating(
+                    transform.translation(),
+                    FLOAT_DURATION_SECS * 2.,
+                    Val::Px(96.),
+                    -56.,
+                ),
+                TextShadow::default(),
+                GlobalZIndex(2),
+            ));
     }
-}
-
-fn spawn_text(
-    cmds: &mut Commands,
-    assets: &PinballDefenseAssets,
-    pos: Vec3,
-    text: String,
-    color: Color,
-    duration: f32,
-) {
-    cmds.spawn((
-        Name::new("Floating Text"),
-        FloatingPoints::new(pos, duration, Vec2::ZERO),
-        absolute_node(Val::Auto),
-        label(assets, text, 32., color),
-    ));
 }
 
 pub(super) fn update_system(
@@ -156,16 +129,28 @@ pub(super) fn update_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::text::FontSize;
+    use std::time::Duration;
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .add_message::<PointsEvent>()
+        .add_message::<TowerUnlockedEvent>()
+        .add_message::<TowerUpgradedEvent>()
+        .init_resource::<Time>()
+        .insert_resource(PinballDefenseAssets::default())
+        .add_systems(Update, (spawn_system, update_system).chain());
+        app
+    }
 
     #[test]
     fn tower_levels_float_only_on_upgrade_at_half_the_points_speed() {
-        let mut app = App::new();
-        app.add_message::<PointsEvent>()
-            .add_message::<TowerUnlockedEvent>()
-            .add_message::<TowerUpgradedEvent>()
-            .init_resource::<Time>()
-            .insert_resource(PinballDefenseAssets::default())
-            .add_systems(Update, (spawn_system, update_system).chain());
+        let mut app = test_app();
         app.world_mut()
             .spawn((PinballCamera, Camera::default(), GlobalTransform::default()));
         let tower = app
@@ -194,10 +179,7 @@ mod tests {
                 .iter(app.world())
                 .find(|(_, text, _, _, _, _)| text.0 == numeral)
                 .unwrap();
-            assert_eq!(
-                floating.timer.duration(),
-                std::time::Duration::from_secs_f32(2.4)
-            );
+            assert_eq!(floating.timer.duration(), Duration::from_secs_f32(2.4));
             assert_eq!(font.font_size, FontSize::Px(27.));
             assert_eq!(node.width, Val::Px(96.));
             assert_eq!(floating.offset, Vec2::new(-48., -56.));
@@ -207,7 +189,7 @@ mod tests {
         }
         app.world_mut()
             .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(0.6));
+            .advance_by(Duration::from_secs_f32(0.6));
         app.update();
         for (floating, _, _, node, color, _) in labels.iter(app.world()) {
             assert!((floating.timer.fraction() - 0.25).abs() < 0.0001);
@@ -224,12 +206,7 @@ mod tests {
 
     #[test]
     fn tower_unlock_floats_for_two_seconds() {
-        let mut app = App::new();
-        app.add_message::<PointsEvent>()
-            .add_message::<TowerUnlockedEvent>()
-            .add_message::<TowerUpgradedEvent>()
-            .insert_resource(PinballDefenseAssets::default())
-            .add_systems(Update, spawn_system);
+        let mut app = test_app();
         let pos = Vec3::new(0.45, -0.18, -0.048);
         app.world_mut()
             .write_message(TowerUnlockedEvent(TowerType::Tesla, pos));
@@ -237,7 +214,7 @@ mod tests {
         let mut texts = app.world_mut().query::<(&FloatingPoints, &Text)>();
         let (floating, text) = texts.single(app.world()).unwrap();
         assert_eq!(floating.world_pos, pos);
-        assert_eq!(floating.timer.duration(), std::time::Duration::from_secs(2));
+        assert_eq!(floating.timer.duration(), Duration::from_secs(2));
         assert_eq!(text.0, "TESLA TOWER UNLOCKED");
     }
 }

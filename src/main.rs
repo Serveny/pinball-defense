@@ -4,17 +4,13 @@ use avian2d::PhysicsPlugins;
 #[cfg(debug_assertions)]
 use bevy::camera::Hdr;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
-use bevy::window::{MonitorSelection, PrimaryWindow, Window, WindowMode};
-pub use bevy_asset_loader::prelude::*;
+use bevy::window::{PrimaryWindow, Window, WindowMode};
 #[cfg(debug_assertions)]
 use bevy_inspector_egui::bevy_egui::{EguiPlugin, PrimaryEguiContext};
 #[cfg(debug_assertions)]
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use bevy_tweening::TweeningPlugin;
 use bevy_window_title_diagnostics::WindowTitleLoggerDiagnosticsPlugin;
-use game::GamePlugin;
-use loading::LoadingScreenPlugin;
-use menu::MenuPlugin;
 use prelude::*;
 use settings::{GraphicsSettings, SoundSettings};
 use std::path::PathBuf;
@@ -56,43 +52,40 @@ fn parse_cli_args() -> CliArgs {
 }
 
 fn main() {
+    let args = parse_cli_args();
     let mut app = App::new();
 
     app.add_plugins((
-        DefaultPlugins.set(AssetPlugin {
-            unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow,
-            ..default()
-        }),
+        DefaultPlugins
+            .set(bevy::render::RenderPlugin {
+                synchronous_pipeline_compilation: args.save.is_some(),
+                ..default()
+            })
+            .set(AssetPlugin {
+                unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow,
+                ..default()
+            }),
         bevy_hanabi::prelude::HanabiPlugin,
         FrameTimeDiagnosticsPlugin::default(),
         TweeningPlugin,
         WindowTitleLoggerDiagnosticsPlugin::default(),
         PhysicsPlugins::default(),
     ))
+    .insert_resource(Gravity(Vec2::X * 2.))
+    .insert_resource(Time::<Fixed>::from_hz(128.))
     .init_state::<AppState>()
     .add_systems(Update, toggle_fullscreen);
 
-    add_physics_settings(&mut app);
-
-    // Only show debug data in debug mode
     #[cfg(debug_assertions)]
     add_debug_plugins(&mut app);
 
-    app.insert_resource(GraphicsSettings::low());
-
-    #[cfg(debug_assertions)]
-    app.insert_resource(SoundSettings {
-        music_volume: 0.,
-        fx_volume: 0.6,
-    });
-
-    #[cfg(not(debug_assertions))]
-    app.insert_resource(SoundSettings {
-        music_volume: 0.4,
-        fx_volume: 0.8,
-    });
-    app.insert_resource(parse_cli_args());
-    app.add_plugins((LoadingScreenPlugin, GamePlugin, MenuPlugin))
+    app.insert_resource(GraphicsSettings::low())
+        .insert_resource(SoundSettings {
+            music_volume: if cfg!(debug_assertions) { 0. } else { 0.4 },
+            fx_volume: if cfg!(debug_assertions) { 0.6 } else { 0.8 },
+        })
+        .insert_resource(args)
+        .add_plugins((loading::plugin, game::plugin, menu::plugin))
         .run();
 }
 
@@ -108,17 +101,8 @@ fn toggle_fullscreen(
             window.mode,
             WindowMode::Fullscreen(..) | WindowMode::BorderlessFullscreen(..)
         );
-        window.mode = if g_sett.is_fullscreen {
-            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
-        } else {
-            WindowMode::Windowed
-        };
+        window.mode = g_sett.window_mode();
     }
-}
-
-fn add_physics_settings(app: &mut App) {
-    app.insert_resource(Gravity(Vec2::X * 2.))
-        .insert_resource(Time::<Fixed>::from_hz(128.));
 }
 
 #[cfg(debug_assertions)]
@@ -239,7 +223,7 @@ mod tests {
             assert_eq!(
                 mode,
                 if fullscreen {
-                    WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+                    WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Current)
                 } else {
                     WindowMode::Windowed
                 }

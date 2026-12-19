@@ -1,16 +1,17 @@
 use super::actions::MenuAction;
-use super::tools::menu_btn::{self, ButtonStyle, MenuButton};
+use super::tools::{
+    label,
+    menu_btn::{self, ButtonStyle},
+};
 use crate::prelude::*;
 use crate::utils::GameColor;
 use bevy::input_focus::{FocusCause, InputFocus};
-use bevy::text::{FontSize, FontSourceTemplate};
 use bevy::ui::auto_directional_navigation::AutoDirectionalNavigation;
 
 #[derive(Component, Clone, Default)]
 pub struct ConfirmPopup;
 
 pub fn spawn(cmds: &mut Commands, assets: &PinballDefenseAssets) {
-    let font = FontSourceTemplate::Handle(assets.menu_font.clone().into());
     let msg = "Unsaved progress will be lost.\nReturn to main menu anyway?".to_string();
     cmds.spawn_scene(bsn! {
         Node {
@@ -44,9 +45,7 @@ pub fn spawn(cmds: &mut Commands, assets: &PinballDefenseAssets) {
                      align_items: AlignItems::Center,
                   }
                   Children [
-                      Text({msg})
-                      TextFont { font: {font}, font_size: FontSize::Px(24.0) }
-                      TextColor({GameColor::WHITE})
+                      @label(assets, msg, 24., GameColor::WHITE)
                   ]
                   --
                   @menu_btn::scene(MenuAction::ConfirmBackToMainMenu, ButtonStyle::Primary, assets, UiRect::default())
@@ -54,7 +53,7 @@ pub fn spawn(cmds: &mut Commands, assets: &PinballDefenseAssets) {
                   @menu_btn::scene(MenuAction::CancelBackToMainMenu, ButtonStyle::Secondary, assets, UiRect::default())
              ]
         ]
-    });
+    }).insert(DespawnOnExit(super::MenuState::PauseMenu));
 }
 
 pub fn despawn(cmds: &mut Commands, q: &Query<Entity, With<ConfirmPopup>>) {
@@ -65,41 +64,31 @@ pub fn despawn(cmds: &mut Commands, q: &Query<Entity, With<ConfirmPopup>>) {
 
 pub fn restrict_navigation(
     q_popup: Query<Entity, With<ConfirmPopup>>,
-    children: Query<&Children>,
-    q_btn: Query<(Entity, Has<AutoDirectionalNavigation>), With<MenuButton>>,
+    buttons: Query<(Entity, &MenuAction, Has<AutoDirectionalNavigation>)>,
     mut focus: ResMut<InputFocus>,
     mut cmds: Commands,
 ) {
-    let Some(popup) = q_popup.iter().next() else {
-        for (btn, has_nav) in &q_btn {
-            if !has_nav {
-                cmds.entity(btn)
-                    .insert(AutoDirectionalNavigation::default());
+    let modal = !q_popup.is_empty();
+    let mut popup_focused = false;
+    let mut first = None;
+    for (id, action, navigable) in &buttons {
+        let in_popup = matches!(
+            action,
+            MenuAction::ConfirmBackToMainMenu | MenuAction::CancelBackToMainMenu
+        );
+        if in_popup {
+            popup_focused |= focus.get() == Some(id);
+            if *action == MenuAction::ConfirmBackToMainMenu {
+                first = Some(id);
             }
         }
-        return;
-    };
-
-    let mut popup_btns = Vec::new();
-    for d in children.iter_descendants(popup) {
-        if q_btn.get(d).is_ok() {
-            popup_btns.push(d);
+        if modal && !in_popup && navigable {
+            cmds.entity(id).remove::<AutoDirectionalNavigation>();
+        } else if (!modal || in_popup) && !navigable {
+            cmds.entity(id).insert(AutoDirectionalNavigation::default());
         }
     }
-
-    for (btn, has_nav) in &q_btn {
-        let in_popup = popup_btns.contains(&btn);
-        if in_popup && !has_nav {
-            cmds.entity(btn)
-                .insert(AutoDirectionalNavigation::default());
-        } else if !in_popup && has_nav {
-            cmds.entity(btn).remove::<AutoDirectionalNavigation>();
-        }
-    }
-
-    if !focus.get().is_some_and(|f| popup_btns.contains(&f))
-        && let Some(first) = popup_btns.first()
-    {
-        focus.set(*first, FocusCause::Navigated);
+    if !popup_focused && let Some(id) = first {
+        focus.set(id, FocusCause::Navigated);
     }
 }

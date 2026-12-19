@@ -1,4 +1,4 @@
-use super::{Enemy, EnemyKind, FREEZE_TINT, walk::walk_system};
+use super::{Enemy, EnemyKind, FREEZE_TINT, fx::EnemyFxAssets, walk::walk_system};
 use crate::game::{
     GameState, IngameTime,
     extra::{ActiveEffects, ExtraFieldKind},
@@ -12,24 +12,20 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const TURN_SMOOTHING: f32 = 0.1;
 
-pub(super) struct EnemyAnimationPlugin;
-
-impl Plugin for EnemyAnimationPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<EnemyModels>()
-            .add_systems(
-                Update,
-                prepare_models.run_if(resource_exists::<PinballDefenseAssets>),
-            )
-            .add_systems(
-                Update,
-                (attach_models, update_motion, animate, tint_models)
-                    .chain()
-                    .after(walk_system)
-                    .after(prepare_models)
-                    .run_if(in_state(GameState::Ingame)),
-            );
-    }
+pub(super) fn plugin(app: &mut App) {
+    app.init_resource::<EnemyModels>()
+        .add_systems(
+            Update,
+            prepare_models.run_if(resource_exists::<PinballDefenseAssets>),
+        )
+        .add_systems(
+            Update,
+            (attach_models, update_motion, tint_models)
+                .chain()
+                .after(walk_system)
+                .after(prepare_models)
+                .run_if(in_state(GameState::Ingame)),
+        );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,13 +39,43 @@ enum Clip {
 }
 
 struct ModelConfig {
-    clips: Vec<(Clip, &'static str)>,
+    clips: &'static [(Clip, &'static str)],
     scale: f32,
-    ground_offset: f32,
     orientation: Quat,
     walk_speed: f32,
-    curve_speed: f32,
-    turn_speed: f32,
+}
+
+impl EnemyKind {
+    fn model(self) -> ModelConfig {
+        let upright = Quat::from_rotation_z(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2);
+        match self {
+            Self::Normal => ModelConfig {
+                clips: &[
+                    (Clip::Idle, "IC_Idle"),
+                    (Clip::Walk, "IC_Walk"),
+                    (Clip::WalkLeft, "IC_Walk_Left"),
+                    (Clip::WalkRight, "IC_Walk_Right"),
+                    (Clip::TurnLeft, "IC_Turn_Left"),
+                    (Clip::TurnRight, "IC_Turn_Right"),
+                ],
+                scale: 1.2,
+                orientation: upright,
+                walk_speed: 0.036,
+            },
+            Self::Tank => ModelConfig {
+                clips: &[(Clip::Idle, "BG_Idle"), (Clip::Walk, "BG_Walk")],
+                scale: 1.8,
+                orientation: upright,
+                walk_speed: 0.0056,
+            },
+            Self::Speeder => ModelConfig {
+                clips: &[(Clip::Walk, "SP_Roll")],
+                scale: 1.4,
+                orientation: Quat::from_rotation_z(PI),
+                walk_speed: 0.026_39,
+            },
+        }
+    }
 }
 
 struct ModelClip {
@@ -74,122 +100,26 @@ fn prepare_models(
     clips: Res<Assets<AnimationClip>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut models: ResMut<EnemyModels>,
-    mut prepared: Local<bool>,
 ) {
-    if *prepared {
-        return;
-    }
-    let normal_ready = prepare_normal_model(&assets, &gltfs, &clips, &mut graphs, &mut models);
-    let tank_ready = prepare_tank_model(&assets, &gltfs, &clips, &mut graphs, &mut models);
-    let speeder_ready = prepare_speeder_model(&assets, &gltfs, &clips, &mut graphs, &mut models);
-    *prepared = normal_ready && tank_ready && speeder_ready;
-}
-
-fn prepare_normal_model(
-    assets: &PinballDefenseAssets,
-    gltfs: &Assets<Gltf>,
-    clips: &Assets<AnimationClip>,
-    graphs: &mut Assets<AnimationGraph>,
-    models: &mut EnemyModels,
-) -> bool {
-    let Some(gltf) = gltfs.get(&assets.normal_enemy) else {
-        return false;
-    };
-    if gltf.animations.iter().any(|h| !clips.contains(h)) {
-        return false;
-    }
-    let config = ModelConfig {
-        clips: vec![
-            (Clip::Idle, "IC_Idle"),
-            (Clip::Walk, "IC_Walk"),
-            (Clip::WalkLeft, "IC_Walk_Left"),
-            (Clip::WalkRight, "IC_Walk_Right"),
-            (Clip::TurnLeft, "IC_Turn_Left"),
-            (Clip::TurnRight, "IC_Turn_Right"),
-        ],
-        scale: 1.2,
-        ground_offset: -0.044,
-        orientation: Quat::from_rotation_z(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2),
-        walk_speed: 0.036,
-        curve_speed: 0.5,
-        turn_speed: 1.0,
-    };
-    match build_model(gltf, clips, graphs, config) {
-        Ok(model) => {
-            models.0.insert(EnemyKind::Normal, model);
-            true
+    for (kind, handle) in [
+        (EnemyKind::Normal, &assets.normal_enemy),
+        (EnemyKind::Tank, &assets.tank_enemy),
+        (EnemyKind::Speeder, &assets.speeder_enemy),
+    ] {
+        if models.0.contains_key(&kind) {
+            continue;
         }
-        Err(reason) => {
-            error!("Cannot prepare normal enemy animations: {reason}");
-            false
+        let Some(gltf) = gltfs.get(handle) else {
+            continue;
+        };
+        if gltf.animations.iter().any(|h| !clips.contains(h)) {
+            continue;
         }
-    }
-}
-
-fn prepare_tank_model(
-    assets: &PinballDefenseAssets,
-    gltfs: &Assets<Gltf>,
-    clips: &Assets<AnimationClip>,
-    graphs: &mut Assets<AnimationGraph>,
-    models: &mut EnemyModels,
-) -> bool {
-    let Some(gltf) = gltfs.get(&assets.tank_enemy) else {
-        return false;
-    };
-    if gltf.animations.iter().any(|h| !clips.contains(h)) {
-        return false;
-    }
-    let config = ModelConfig {
-        clips: vec![(Clip::Idle, "BG_Idle"), (Clip::Walk, "BG_Walk")],
-        scale: 1.8,
-        ground_offset: -0.044,
-        orientation: Quat::from_rotation_z(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_2),
-        walk_speed: 0.0056,
-        curve_speed: 0.5,
-        turn_speed: 1.0,
-    };
-    match build_model(gltf, clips, graphs, config) {
-        Ok(model) => {
-            models.0.insert(EnemyKind::Tank, model);
-            true
-        }
-        Err(reason) => {
-            error!("Cannot prepare tank enemy animations: {reason}");
-            false
-        }
-    }
-}
-
-fn prepare_speeder_model(
-    assets: &PinballDefenseAssets,
-    gltfs: &Assets<Gltf>,
-    clips: &Assets<AnimationClip>,
-    graphs: &mut Assets<AnimationGraph>,
-    models: &mut EnemyModels,
-) -> bool {
-    let Some(gltf) = gltfs.get(&assets.speeder_enemy) else {
-        return false;
-    };
-    if gltf.animations.iter().any(|h| !clips.contains(h)) {
-        return false;
-    }
-    let config = ModelConfig {
-        clips: vec![(Clip::Walk, "SP_Roll")],
-        scale: 1.4,
-        ground_offset: -0.044,
-        orientation: Quat::from_rotation_z(PI),
-        walk_speed: 0.026_39,
-        curve_speed: 0.5,
-        turn_speed: 1.0,
-    };
-    match build_model(gltf, clips, graphs, config) {
-        Ok(model) => {
-            models.0.insert(EnemyKind::Speeder, model);
-            true
-        }
-        Err(reason) => {
-            error!("Cannot prepare speeder enemy animations: {reason}");
-            false
+        match build_model(gltf, &clips, &mut graphs, kind.model()) {
+            Ok(model) => {
+                models.0.insert(kind, model);
+            }
+            Err(reason) => error!("Cannot prepare {kind:?} enemy animations: {reason}"),
         }
     }
 }
@@ -208,7 +138,7 @@ fn build_model(
         .clone();
     let mut graph = AnimationGraph::new();
     let mut nodes = Vec::new();
-    for &(kind, name) in &config.clips {
+    for &(kind, name) in config.clips {
         let handle = gltf
             .named_animations
             .get(name)
@@ -243,30 +173,26 @@ fn build_model(
 #[derive(Component)]
 struct ModelAttached;
 
-#[derive(Component)]
-pub(super) struct EnemyVisual {
-    owner: Entity,
-    pub(super) kind: EnemyKind,
+#[derive(Component, Default)]
+struct EnemyVisual {
+    kind: EnemyKind,
+    players: Vec<Entity>,
     previous_position: Vec3,
     heading: f32,
     phase: f32,
-    speed: f32,
-    yaw_speed: f32,
 }
 
 #[derive(Component)]
-struct LocomotionPlayer(Entity);
-
-#[derive(Component)]
-struct ModelMaterials(Vec<(Handle<StandardMaterial>, Color)>);
+pub(super) struct OriginalColor(pub Color);
 
 fn attach_models(
     mut cmds: Commands,
     models: Res<EnemyModels>,
     enemies: Query<(Entity, &Enemy, &Transform), Without<ModelAttached>>,
+    effects: Res<EnemyFxAssets>,
 ) {
     for (owner, enemy, transform) in &enemies {
-        let Some(model) = models.0.get(&enemy.kind()) else {
+        let Some(model) = models.0.get(&enemy.kind) else {
             continue;
         };
         let direction = enemy.step.direction;
@@ -275,19 +201,17 @@ fn attach_models(
             p.spawn((
                 Name::new("Enemy animated visual"),
                 WorldAssetRoot(model.scene.clone()),
-                Transform::from_xyz(0.0, 0.0, model.config.ground_offset)
+                Transform::from_xyz(0.0, 0.0, -0.044)
                     .with_scale(Vec3::splat(model.config.scale))
                     .with_rotation(Quat::from_rotation_z(heading) * model.config.orientation),
                 EnemyVisual {
-                    owner,
-                    kind: enemy.kind(),
+                    kind: enemy.kind,
                     previous_position: transform.translation,
                     heading,
-                    phase: 0.0,
-                    speed: 0.0,
-                    yaw_speed: 0.0,
+                    ..default()
                 },
             ))
+            .with_child(effects.smoke(enemy.kind))
             .observe(on_model_ready);
         });
     }
@@ -296,21 +220,21 @@ fn attach_models(
 fn on_model_ready(
     ready: On<WorldInstanceReady>,
     mut cmds: Commands,
-    visuals: Query<&EnemyVisual>,
+    mut visuals: Query<(&ChildOf, &mut EnemyVisual)>,
     models: Res<EnemyModels>,
     children: Query<&Children>,
     mut players: Query<&mut AnimationPlayer>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
 ) {
-    let Ok(visual) = visuals.get(ready.entity) else {
+    let Ok((parent, mut visual)) = visuals.get_mut(ready.entity) else {
         return;
     };
     let Some(model) = models.0.get(&visual.kind) else {
         return;
     };
+    visual.players.clear();
     let mut copies = HashMap::new();
-    let mut originals = Vec::new();
     for entity in children.iter_descendants(ready.entity) {
         if let Ok(mut player) = players.get_mut(entity) {
             for clip in &model.clips {
@@ -320,28 +244,25 @@ fn on_model_ready(
                     .pause()
                     .set_weight(if clip.kind == Clip::Walk { 1.0 } else { 0.0 });
             }
-            cmds.entity(entity).insert((
-                AnimationGraphHandle(model.graph.clone()),
-                LocomotionPlayer(ready.entity),
-            ));
+            cmds.entity(entity)
+                .insert(AnimationGraphHandle(model.graph.clone()));
+            visual.players.push(entity);
         }
         if let Ok(handle) = mesh_materials.get(entity) {
             let copy = copies.entry(handle.0.id()).or_insert_with(|| {
                 materials.get(&handle.0).cloned().map(|material| {
                     let color = material.base_color;
-                    let copy = materials.add(material);
-                    originals.push((copy.clone(), color));
-                    copy
+                    (materials.add(material), color)
                 })
             });
-            if let Some(copy) = copy {
-                cmds.entity(entity).insert(MeshMaterial3d(copy.clone()));
+            if let Some((copy, color)) = copy {
+                cmds.entity(entity)
+                    .insert((MeshMaterial3d(copy.clone()), OriginalColor(*color)));
             }
         }
     }
-    cmds.entity(ready.entity).insert(ModelMaterials(originals));
-    cmds.entity(visual.owner)
-        .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>();
+    cmds.entity(parent.parent())
+        .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>, OriginalColor)>();
 }
 
 fn signed_angle(angle: f32) -> f32 {
@@ -349,11 +270,8 @@ fn signed_angle(angle: f32) -> f32 {
 }
 
 fn motion(previous: Vec3, current: Vec3, heading: f32, dt: f32) -> (f32, f32, f32) {
-    if dt <= 0.0 {
-        return (0.0, heading, 0.0);
-    }
     let delta = (current - previous).truncate();
-    if delta.length_squared() < 1e-12 {
+    if dt <= 0.0 || delta.length_squared() < 1e-12 {
         return (0.0, heading, 0.0);
     }
     let blend = 1.0 - (-dt / TURN_SMOOTHING).exp();
@@ -364,15 +282,17 @@ fn motion(previous: Vec3, current: Vec3, heading: f32, dt: f32) -> (f32, f32, f3
 fn update_motion(
     time: Res<Time>,
     models: Res<EnemyModels>,
-    enemies: Query<&Transform, (With<Enemy>, Without<EnemyVisual>)>,
-    mut visuals: Query<(&mut EnemyVisual, &mut Transform), Without<Enemy>>,
+    enemies: Query<&Transform, With<Enemy>>,
+    mut visuals: Query<(&ChildOf, &mut EnemyVisual, &mut Transform), Without<Enemy>>,
+    mut players: Query<&mut AnimationPlayer>,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
-    for (mut visual, mut transform) in &mut visuals {
-        let Ok(actor) = enemies.get(visual.owner) else {
+    let blend = 1.0 - (-dt / 0.08).exp();
+    for (parent, mut visual, mut transform) in &mut visuals {
+        let Ok(actor) = enemies.get(parent.parent()) else {
             continue;
         };
         let Some(model) = models.0.get(&visual.kind) else {
@@ -385,112 +305,80 @@ fn update_motion(
             dt,
         );
         visual.previous_position = actor.translation;
-        visual.speed = speed;
         visual.heading = heading;
-        visual.yaw_speed = yaw;
         transform.rotation = Quat::from_rotation_z(heading) * model.config.orientation;
+        let (rate, weights) = model.animation(speed, yaw);
+        visual.phase = (visual.phase + dt * rate).fract();
+        for &id in &visual.players {
+            let Ok(mut player) = players.get_mut(id) else {
+                continue;
+            };
+            for clip in &model.clips {
+                let active = player.play(clip.node);
+                let target = weight(&weights, clip.kind);
+                let weight = active.weight() + (target - active.weight()) * blend;
+                active
+                    .set_weight(weight)
+                    .seek_to(visual.phase * clip.duration);
+            }
+        }
+    }
+}
+
+fn weight(weights: &[(Clip, f32)], kind: Clip) -> f32 {
+    weights
+        .iter()
+        .find(|(clip, _)| *clip == kind)
+        .map_or(0., |(_, value)| *value)
+}
+
+impl EnemyModel {
+    fn animation(&self, speed: f32, yaw: f32) -> (f32, [(Clip, f32); 2]) {
+        use Clip::*;
+        let clip = |kind| self.clips.iter().find(|c| c.kind == kind);
+        let (turn, curve) = if yaw >= 0. {
+            (TurnLeft, WalkLeft)
+        } else {
+            (TurnRight, WalkRight)
+        };
         let (kind, rate) = if speed >= 1e-4 {
-            (
-                Clip::Walk,
-                speed / (model.config.walk_speed * model.config.scale),
-            )
-        } else if yaw.abs() > 0.01 && model.config.turn_speed > 0.0 {
-            (
-                if yaw > 0.0 {
-                    Clip::TurnLeft
-                } else {
-                    Clip::TurnRight
-                },
-                yaw.abs() / model.config.turn_speed,
-            )
+            (Walk, speed / (self.config.walk_speed * self.config.scale))
+        } else if yaw.abs() > 0.01 {
+            (turn, yaw.abs())
         } else {
-            (Clip::Idle, 1.0)
+            (Idle, 1.)
         };
-        if let Some(clip) = model.clips.iter().find(|c| c.kind == kind) {
-            visual.phase = (visual.phase + dt * rate / clip.duration).fract();
-        }
-    }
-}
-
-fn clip_weights(model: &EnemyModel, speed: f32, yaw: f32) -> Vec<(Clip, f32)> {
-    let has = |kind| model.clips.iter().any(|c| c.kind == kind);
-    if speed < 1e-4 {
-        let turn = if yaw >= 0.0 {
-            Clip::TurnLeft
+        let Some(primary) = clip(kind) else {
+            let fallback = if clip(Idle).is_some() { Idle } else { Walk };
+            return (0., [(fallback, 1.), (curve, 0.)]);
+        };
+        let amount = if kind == Walk && clip(curve).is_some() {
+            (yaw.abs() / (0.5 * rate)).clamp(0., 1.)
         } else {
-            Clip::TurnRight
+            0.
         };
-        return vec![(
-            if yaw.abs() > 0.01 && has(turn) {
-                turn
-            } else if has(Clip::Idle) {
-                Clip::Idle
-            } else {
-                Clip::Walk
-            },
-            1.0,
-        )];
-    }
-    let rate = speed / (model.config.walk_speed * model.config.scale);
-    let curve = if yaw >= 0.0 {
-        Clip::WalkLeft
-    } else {
-        Clip::WalkRight
-    };
-    let amount = if has(curve) && model.config.curve_speed > 0.0 {
-        (yaw.abs() / (model.config.curve_speed * rate)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    vec![(Clip::Walk, 1.0 - amount), (curve, amount)]
-}
-
-fn animate(
-    time: Res<Time>,
-    models: Res<EnemyModels>,
-    visuals: Query<&EnemyVisual>,
-    mut players: Query<(&LocomotionPlayer, &mut AnimationPlayer)>,
-) {
-    let blend = 1.0 - (-time.delta_secs() / 0.08).exp();
-    for (owner, mut player) in &mut players {
-        let Ok(visual) = visuals.get(owner.0) else {
-            continue;
-        };
-        let Some(model) = models.0.get(&visual.kind) else {
-            continue;
-        };
-        let weights = clip_weights(model, visual.speed, visual.yaw_speed);
-        for clip in &model.clips {
-            let target = weights
-                .iter()
-                .find(|(kind, _)| *kind == clip.kind)
-                .map_or(0.0, |(_, w)| *w);
-            let active = player.play(clip.node);
-            let weight = active.weight() + (target - active.weight()) * blend;
-            active
-                .set_weight(weight)
-                .seek_to(visual.phase * clip.duration);
-        }
+        (
+            rate / primary.duration,
+            [(kind, 1. - amount), (curve, amount)],
+        )
     }
 }
 
 fn tint_models(
     effects: Res<ActiveEffects>,
     ig_time: Res<IngameTime>,
-    originals: Query<&ModelMaterials>,
+    originals: Query<(&MeshMaterial3d<StandardMaterial>, &OriginalColor)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let frozen = effects.is_active(**ig_time, ExtraFieldKind::SlowDown);
-    for originals in &originals {
-        for (handle, color) in &originals.0 {
-            let target = if frozen { FREEZE_TINT } else { *color };
-            if materials
-                .get(handle)
-                .is_some_and(|material| material.base_color != target)
-                && let Some(mut material) = materials.get_mut(handle)
-            {
-                material.base_color = target;
-            }
+    for (handle, color) in &originals {
+        let target = if frozen { FREEZE_TINT } else { color.0 };
+        if materials
+            .get(&handle.0)
+            .is_some_and(|mat| mat.base_color != target)
+            && let Some(mut mat) = materials.get_mut(&handle.0)
+        {
+            mat.base_color = target;
         }
     }
 }

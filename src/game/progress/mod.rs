@@ -4,8 +4,9 @@ mod radial;
 pub use bar::spawn;
 pub use radial::{RadialProgressBar, RadialProgressCasing, RadialProgressGlow, spawn_radial};
 
-use super::{EventState, GameState};
+use super::{GameState, events_active};
 use crate::prelude::*;
+#[cfg(test)]
 use crate::utils::RelEntity;
 
 pub const ENEMY_HEALTH_COLOR: Color = Color::srgb_u8(235, 55, 55);
@@ -29,131 +30,64 @@ pub(crate) fn level_glow_material(color: Color) -> StandardMaterial {
     }
 }
 
-pub type QueryProgressBar<'w, 's, 'a> = Query<
-    'w,
-    's,
-    (
-        &'a RelEntity,
-        &'a mut Progress,
-        Option<&'a mut RadialProgressBar>,
-    ),
->;
-pub struct ProgressPlugin;
-
-impl Plugin for ProgressPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_message::<ProgressBarCountUpEvent>()
-            .add_message::<ProgressBarFullEvent>()
-            .add_message::<ProgressBarResetEvent>()
-            .register_type::<Progress>()
-            .add_systems(
-                Update,
-                (
-                    bar::scale_system,
-                    radial::radial_rotation_system,
-                    bar_full_system,
-                    bar::activate_animation_system,
-                )
-                    .run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (on_count_up_system, reset_on_upgrade_system).run_if(in_state(EventState::Active)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.add_message::<ProgressBarCountUpEvent>()
+        .add_message::<ProgressBarFullEvent>()
+        .add_message::<ProgressBarResetEvent>()
+        .register_type::<Progress>()
+        .add_systems(
+            Update,
+            (update_progress, notify_full).chain().run_if(events_active),
+        )
+        .add_systems(
+            Update,
+            (bar::scale_system, radial::radial_rotation_system)
+                .after(update_progress)
+                .run_if(in_state(GameState::Ingame)),
+        );
 }
 
-#[derive(Component, Clone, Default, Deref, DerefMut, Reflect)]
+#[derive(Component, Clone, Default, Reflect)]
 #[reflect(Component)]
 pub struct Progress(pub f32);
 
-impl Progress {
-    fn is_full(&self) -> bool {
-        self.0 >= 1.
-    }
-}
-
 #[derive(Message)]
-pub struct ProgressBarCountUpEvent {
-    rel_id: Entity,
-    amount: f32,
-}
-
-impl ProgressBarCountUpEvent {
-    pub fn new(rel_id: Entity, amount: f32) -> Self {
-        Self { rel_id, amount }
-    }
-
-    pub fn rel_id(&self) -> Entity {
-        self.rel_id
-    }
-}
-
-fn on_count_up_system(
-    mut evr: MessageReader<ProgressBarCountUpEvent>,
-    mut q_progress: QueryProgressBar,
-) {
-    for ev in evr.read() {
-        for (_, mut progress, radial) in q_progress.iter_mut().filter(|(p, _, _)| p.0 == ev.rel_id)
-        {
-            let new = (progress.0 + ev.amount).clamp(0., 1.);
-            if new != progress.0 {
-                progress.0 = new;
-                if let Some(mut bar) = radial {
-                    bar.stop_fast_forward();
-                }
-            }
-        }
-    }
-}
-
-fn reset_on_upgrade_system(
-    mut evr: MessageReader<ProgressBarResetEvent>,
-    mut q_progress: QueryProgressBar,
-) {
-    for ev in evr.read() {
-        for (_, mut progress, radial) in
-            q_progress.iter_mut().filter(|(r, _, _)| r.0 == ev.rel_id())
-        {
-            progress.0 = 0.;
-            if let Some(mut bar) = radial {
-                bar.start_fast_forward();
-            }
-        }
-    }
-}
+pub struct ProgressBarCountUpEvent(pub Entity, pub f32);
 
 #[derive(Message)]
 pub struct ProgressBarFullEvent(pub Entity);
 
 #[derive(Message)]
-pub struct ProgressBarResetEvent {
-    rel_id: Entity,
-}
+pub struct ProgressBarResetEvent(pub Entity);
 
-impl ProgressBarResetEvent {
-    pub fn new(rel_id: Entity) -> Self {
-        Self { rel_id }
-    }
-
-    pub fn rel_id(&self) -> Entity {
-        self.rel_id
-    }
-}
-
-fn bar_full_system(
-    mut full_ev: MessageWriter<ProgressBarFullEvent>,
-    q_bar: Query<
-        (&RelEntity, &Progress),
-        (
-            Changed<Progress>,
-            Or<(With<bar::ProgressBar>, With<RadialProgressBar>)>,
-        ),
-    >,
+pub(super) fn update_progress(
+    mut hits: MessageReader<ProgressBarCountUpEvent>,
+    mut resets: MessageReader<ProgressBarResetEvent>,
+    mut progress: Query<&mut Progress>,
 ) {
-    for (rel_id, bar) in q_bar.iter() {
-        if bar.is_full() {
-            full_ev.write(ProgressBarFullEvent(rel_id.0));
+    for &ProgressBarCountUpEvent(id, amount) in hits.read() {
+        let Ok(mut value) = progress.get_mut(id) else {
+            continue;
+        };
+        let next = (value.0 + amount).clamp(0., 1.);
+        if value.0 != next {
+            value.0 = next;
+        }
+    }
+    for reset in resets.read() {
+        if let Ok(mut value) = progress.get_mut(reset.0) {
+            value.0 = 0.;
+        }
+    }
+}
+
+fn notify_full(
+    progress: Query<(Entity, &Progress), Changed<Progress>>,
+    mut full: MessageWriter<ProgressBarFullEvent>,
+) {
+    for (id, value) in progress {
+        if value.0 >= 1. {
+            full.write(ProgressBarFullEvent(id));
         }
     }
 }
@@ -184,41 +118,29 @@ mod tests {
         }
     }
 
-    #[derive(Resource, Default)]
-    struct Collected(Vec<Entity>);
-
-    fn collect_full_events(
-        mut evr: MessageReader<ProgressBarFullEvent>,
-        mut col: ResMut<Collected>,
-    ) {
-        for ProgressBarFullEvent(id) in evr.read() {
-            col.0.push(*id);
-        }
-    }
-
     #[test]
-    fn bar_full_system_fires_only_for_physical_bars() {
+    fn one_full_event_per_owner_even_with_multiple_views() {
         let mut app = App::new();
-        app.add_message::<ProgressBarFullEvent>();
-        app.init_resource::<Collected>();
-        app.add_systems(Update, (bar_full_system, collect_full_events).chain());
-
-        let parent = app.world_mut().spawn_empty().id();
-
-        // 3D radial bar
-        app.world_mut().spawn((
-            RelEntity(parent),
-            Progress(1.0),
-            RadialProgressBar::default(),
-        ));
-
-        // Non-physical bar (e.g. UI bar) without ProgressBar or RadialProgressBar
-        app.world_mut().spawn((RelEntity(parent), Progress(1.0)));
-
+        app.add_message::<ProgressBarFullEvent>()
+            .add_message::<ProgressBarCountUpEvent>()
+            .add_message::<ProgressBarResetEvent>()
+            .add_systems(Update, (update_progress, notify_full).chain());
+        let world = app.world_mut();
+        let owner = world.spawn(Progress(0.75)).id();
+        world.spawn((RelEntity(owner), RadialProgressBar::default()));
+        world.spawn(RelEntity(owner));
+        for _ in 0..2 {
+            world.write_message(ProgressBarCountUpEvent(owner, 0.25));
+        }
         app.update();
-
-        let events = &app.world().resource::<Collected>().0;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0], parent);
+        let events = app.world().resource::<Messages<ProgressBarFullEvent>>();
+        assert_eq!(
+            events
+                .get_cursor()
+                .read(events)
+                .map(|event| event.0)
+                .collect::<Vec<_>>(),
+            [owner]
+        );
     }
 }

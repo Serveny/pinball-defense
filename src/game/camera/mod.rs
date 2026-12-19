@@ -1,6 +1,7 @@
-use self::fps::{FpsCamSettings, LookDirection};
+use self::fps::LookDirection;
 use super::GameState;
 use super::ball::NudgeEvent;
+use super::ball_starter::{BallSpawn, BallStarterFireEndEvent, BallStarterState};
 use crate::prelude::*;
 use crate::settings::GraphicsSettings;
 use bevy::camera::Hdr;
@@ -10,31 +11,21 @@ use bevy::post_process::bloom::Bloom;
 use bevy::render::render_resource::{TextureViewDescriptor, TextureViewDimension};
 use bevy_tweening::lens::TransformPositionLens;
 use bevy_tweening::{Lens, Tween, TweenAnim};
+use std::time::Duration;
 
-mod dynamic;
 mod fps;
 
-pub struct PinballCameraPlugin;
-
-impl Plugin for PinballCameraPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_state::<CameraState>()
-            .init_resource::<FpsCamSettings>()
-            .add_systems(OnEnter(GameState::Init), spawn)
-            .add_systems(
-                Update,
-                (fps::on_keyboard_mouse_motion_system, fps::gamepad_input)
-                    .run_if(in_state(CameraState::FpsCamera)),
-            )
-            .add_systems(
-                Update,
-                dynamic::on_ball_start_cam_system.run_if(in_state(CameraState::Dynamic)),
-            )
-            .add_systems(
-                Update,
-                on_nudge_system.run_if(in_state(CameraState::Dynamic)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.init_state::<CameraState>()
+        .add_systems(OnEnter(GameState::Init), spawn)
+        .add_systems(
+            Update,
+            fps::move_camera.run_if(in_state(CameraState::FpsCamera)),
+        )
+        .add_systems(
+            Update,
+            (follow_starter, on_nudge_system).run_if(in_state(CameraState::Dynamic)),
+        );
 }
 
 #[derive(States, Debug, Clone, Eq, PartialEq, Hash, Default)]
@@ -54,7 +45,7 @@ fn spawn(
     g_setting: Res<GraphicsSettings>,
 ) {
     let start = Transform::from_translation(START_POS).looking_at(Vec3::ZERO, Vec3::Z);
-    let mut camera = cmds.spawn((
+    cmds.spawn((
         Name::new("Camera"),
         PinballCamera,
         start,
@@ -64,7 +55,7 @@ fn spawn(
             intensity: g_setting.bloom_intensity(),
             ..default()
         },
-        //UiCameraConfig { show_ui: false },
+        IsDefaultUiCamera,
         Skybox {
             image: Some(assets.skybox.clone()),
             brightness: 1600.,
@@ -77,57 +68,52 @@ fn spawn(
             ..default()
         },
         LookDirection::default(),
-        TweenAnim::new(init_tracking_shot()),
+        tracking_shot((START_POS, LOOK_POS), (CAM_LOW_POS, LOOK_POS), 4),
         Hdr,
     ));
-    camera.insert(IsDefaultUiCamera);
     place_skybox(assets, images);
 }
 
 const START_POS: Vec3 = Vec3::new(2.9, 1.8, 1.9);
 const LOOK_POS: Vec3 = Vec3::new(0.7, 0., 0.);
 const CAM_LOW_POS: Vec3 = Vec3::new(1.9, 0., 0.9);
+type View = (Vec3, Vec3);
 struct CamTransformLens {
-    start: Vec3,
-    end: Vec3,
-    look_at_start: Vec3,
-    look_at_end: Vec3,
-}
-
-impl CamTransformLens {
-    pub fn new(start: Vec3, end: Vec3, look_at_start: Vec3, look_at_end: Vec3) -> Self {
-        Self {
-            start,
-            end,
-            look_at_start,
-            look_at_end,
-        }
-    }
-
-    fn look_static(start: Vec3, end: Vec3, look_at: Vec3) -> Self {
-        Self {
-            start,
-            end,
-            look_at_start: look_at,
-            look_at_end: look_at,
-        }
-    }
+    start: View,
+    end: View,
 }
 
 impl Lens<Transform> for CamTransformLens {
     fn lerp(&mut self, mut target: Mut<Transform>, ratio: f32) {
-        target.translation = self.start + (self.end - self.start) * ratio;
-        let look_at = self.look_at_start + (self.look_at_end - self.look_at_start) * ratio;
-        target.look_at(look_at, Vec3::Z);
+        target.translation = self.start.0.lerp(self.end.0, ratio);
+        target.look_at(self.start.1.lerp(self.end.1, ratio), Vec3::Z);
     }
 }
 
-fn init_tracking_shot() -> Tween {
-    Tween::new(
+fn tracking_shot(start: View, end: View, seconds: u64) -> TweenAnim {
+    TweenAnim::new(Tween::new(
         EaseFunction::CubicOut,
-        std::time::Duration::from_secs(4),
-        CamTransformLens::look_static(START_POS, CAM_LOW_POS, LOOK_POS),
-    )
+        Duration::from_secs(seconds),
+        CamTransformLens { start, end },
+    ))
+}
+
+fn follow_starter(
+    mut cmds: Commands,
+    camera: Single<Entity, With<PinballCamera>>,
+    starter: Res<State<BallStarterState>>,
+    mut fired: MessageReader<BallStarterFireEndEvent>,
+    spawn: Res<BallSpawn>,
+) {
+    let table = (CAM_LOW_POS, LOOK_POS);
+    let launcher = (Vec3::new(1.7, 0.9, 1.4), spawn.0);
+    if starter.is_changed() && *starter == BallStarterState::Charge {
+        cmds.entity(*camera)
+            .insert(tracking_shot(table, launcher, 1));
+    } else if fired.read().next().is_some() {
+        cmds.entity(*camera)
+            .insert(tracking_shot(launcher, table, 1));
+    }
 }
 
 fn on_nudge_system(
@@ -144,30 +130,16 @@ fn on_nudge_system(
     let pos = transform.translation;
     let left = pos + Vec3::new(0., -0.05, 0.);
     let right = pos + Vec3::new(0., 0.05, 0.);
-    let shake = Tween::new(
-        EaseFunction::QuadraticInOut,
-        std::time::Duration::from_millis(60),
-        TransformPositionLens {
-            start: pos,
-            end: left,
-        },
-    )
-    .then(Tween::new(
-        EaseFunction::QuadraticInOut,
-        std::time::Duration::from_millis(60),
-        TransformPositionLens {
-            start: left,
-            end: right,
-        },
-    ))
-    .then(Tween::new(
-        EaseFunction::QuadraticInOut,
-        std::time::Duration::from_millis(60),
-        TransformPositionLens {
-            start: right,
-            end: pos,
-        },
-    ));
+    let step = |start, end| {
+        Tween::new(
+            EaseFunction::QuadraticInOut,
+            Duration::from_millis(60),
+            TransformPositionLens { start, end },
+        )
+    };
+    let shake = step(pos, left)
+        .then(step(left, right))
+        .then(step(right, pos));
     cmds.entity(cam).insert(TweenAnim::new(shake));
 }
 

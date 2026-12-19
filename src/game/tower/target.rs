@@ -1,5 +1,5 @@
 use super::TowerSightSensor;
-use crate::game::enemy::{Enemy, OnEnemyDespawnEvent};
+use crate::game::enemy::Enemy;
 use crate::prelude::*;
 use crate::utils::RelEntity;
 use bevy::platform::collections::HashSet;
@@ -8,34 +8,10 @@ use bevy::platform::collections::HashSet;
 #[reflect(Component)]
 pub(super) struct SightRadius(pub f32);
 
-#[derive(Component)]
-pub(super) struct TargetPos(pub Option<Vec3>);
-
-pub(super) fn target_pos_by_afe_system(
-    mut q_afe: Query<(&mut TargetPos, &AimFirstEnemy)>,
-    q_enemy: Query<&Transform, With<Enemy>>,
-) {
-    for (mut target_pos, afe) in q_afe.iter_mut() {
-        target_pos.0 = afe
-            .0
-            .and_then(|enemy_id| q_enemy.get(enemy_id).ok().map(|item| item.translation));
-    }
-}
-
-#[derive(Component)]
-pub(super) struct AimFirstEnemy(pub Option<Entity>);
-
-pub(super) fn aim_first_enemy_system(mut q_afe: Query<(&mut AimFirstEnemy, &EnemiesWithinReach)>) {
-    for (mut aim_enemy, ewr) in q_afe.iter_mut() {
-        match aim_enemy.0 {
-            Some(enemy_id) => {
-                if !ewr.0.contains(&enemy_id) {
-                    aim_enemy.0 = None;
-                }
-            }
-            None => aim_enemy.0 = ewr.0.iter().next().copied(),
-        }
-    }
+#[derive(Component, Default)]
+pub(super) struct AimFirstEnemy {
+    enemy: Option<Entity>,
+    pub position: Option<Vec3>,
 }
 
 #[derive(Component, Default)]
@@ -44,28 +20,9 @@ pub(super) struct EnemiesWithinReach(pub HashSet<Entity>);
 #[derive(Component, Default)]
 pub(super) struct Targets(pub HashSet<Entity>);
 
-pub(super) fn single_target_selection_system(
-    mut q_single: Query<(&mut Targets, &AimFirstEnemy), Without<ConeFov>>,
-) {
-    for (mut targets, afe) in q_single.iter_mut() {
-        targets.0.clear();
-        if let Some(enemy_id) = afe.0 {
-            targets.0.insert(enemy_id);
-        }
-    }
-}
-
-#[derive(Component, Reflect)]
+#[derive(Component, Default, Reflect)]
 #[reflect(Component)]
 pub struct TargetAllInReach;
-
-pub(super) fn reach_selection_system(
-    mut q_reach: Query<(&mut Targets, &EnemiesWithinReach), With<TargetAllInReach>>,
-) {
-    for (mut targets, reach) in q_reach.iter_mut() {
-        targets.0.clone_from(&reach.0);
-    }
-}
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
@@ -74,41 +31,54 @@ pub struct ConeFov(pub f32);
 #[derive(Component)]
 pub struct ConeAim(pub Vec3);
 
-pub(super) fn cone_selection_system(
-    mut q_cone: Query<(
-        Entity,
-        &mut Targets,
-        &ConeFov,
-        Option<&AimFirstEnemy>,
+pub(super) fn select_targets_system(
+    mut towers: Query<(
         &EnemiesWithinReach,
+        &mut Targets,
+        Option<&mut AimFirstEnemy>,
+        Has<ConeFov>,
+        Has<TargetAllInReach>,
     )>,
-    q_enemy: Query<&Transform, With<Enemy>>,
-    q_aim_child: Query<(&GlobalTransform, &ConeAim, &RelEntity)>,
+    enemies: Query<&Transform, With<Enemy>>,
 ) {
-    for (tower_id, mut targets, fov, afe, reach) in q_cone.iter_mut() {
-        targets.0.clear();
-        let active = match afe {
-            None => true,
-            Some(afe) => afe.0.is_some(),
+    for (reach, mut targets, aim, cone, all) in &mut towers {
+        if all {
+            targets.0.clone_from(&reach.0);
+        } else if let Some(mut aim) = aim {
+            aim.enemy = match aim.enemy {
+                Some(id) => reach.0.contains(&id).then_some(id),
+                None => reach.0.iter().next().copied(),
+            };
+            aim.position = aim
+                .enemy
+                .and_then(|id| enemies.get(id).ok())
+                .map(|tf| tf.translation);
+            targets.0.clear();
+            if !cone {
+                targets.0.extend(aim.enemy);
+            }
+        }
+    }
+}
+
+pub(super) fn cone_selection_system(
+    mut towers: Query<(&mut Targets, &ConeFov, &AimFirstEnemy, &EnemiesWithinReach)>,
+    enemies: Query<&Transform, With<Enemy>>,
+    pivots: Query<(&GlobalTransform, &ConeAim, &RelEntity)>,
+) {
+    for (pivot, axis, tower) in &pivots {
+        let Ok((mut targets, fov, aim, reach)) = towers.get_mut(tower.0) else {
+            continue;
         };
-        if !active {
+        if aim.enemy.is_none() {
             continue;
         }
-        let Some((aim_global, aim, _)) = q_aim_child
-            .iter()
-            .find(|(_, _, rel_id)| rel_id.0 == tower_id)
-        else {
-            continue;
-        };
-        let (_, rotation, _) = aim_global.to_scale_rotation_translation();
-        let beam = rotation * aim.0;
-        let apex = aim_global.translation();
-        let half_angle = fov.0 / 2.;
-        for enemy_id in &reach.0 {
-            if let Ok(enemy_tf) = q_enemy.get(*enemy_id)
-                && is_in_cone(beam, enemy_tf.translation - apex, half_angle)
+        let beam = pivot.rotation() * axis.0;
+        for &enemy in &reach.0 {
+            if let Ok(tf) = enemies.get(enemy)
+                && is_in_cone(beam, tf.translation - pivot.translation(), fov.0 / 2.)
             {
-                targets.0.insert(*enemy_id);
+                targets.0.insert(enemy);
             }
         }
     }
@@ -118,70 +88,36 @@ pub(super) fn is_in_cone(beam: Vec3, to_enemy: Vec3, half_angle: f32) -> bool {
     beam != Vec3::ZERO && to_enemy != Vec3::ZERO && beam.angle_between(to_enemy) <= half_angle
 }
 
-pub(super) fn on_enemy_enter_reach_system(
-    mut evr: MessageReader<CollisionStart>,
-    mut q_ewr: Query<&mut EnemiesWithinReach>,
-    q_tower_sight: Query<&ChildOf, With<TowerSightSensor>>,
+pub(super) fn update_reach_system(
+    mut started: MessageReader<CollisionStart>,
+    mut ended: MessageReader<CollisionEnd>,
+    mut despawned: RemovedComponents<Enemy>,
+    mut towers: Query<&mut EnemiesWithinReach>,
+    sensors: Query<&ChildOf, With<TowerSightSensor>>,
 ) {
-    for ev in evr.read() {
-        // if *flag == CollisionEventFlags::SENSOR {
-        edit_eir(
-            ev.collider1,
-            ev.collider2,
-            &mut q_ewr,
-            &q_tower_sight,
-            |eir, enemy_id| {
-                //log!("Insert: {enemy_id:?}");
-                eir.0.insert(enemy_id);
-            },
-        );
-    }
-}
-
-pub(super) fn on_enemy_leave_reach_system(
-    mut evr: MessageReader<CollisionEnd>,
-    mut q_ewr: Query<&mut EnemiesWithinReach>,
-    q_tower_sight: Query<&ChildOf, With<TowerSightSensor>>,
-) {
-    for ev in evr.read() {
-        // if *flag == CollisionEventFlags::SENSOR {
-        edit_eir(
-            ev.collider1,
-            ev.collider2,
-            &mut q_ewr,
-            &q_tower_sight,
-            |eir, enemy_id| {
-                //log!("Remove: {enemy_id:?}");
-                eir.0.remove(&enemy_id);
-            },
-        );
-    }
-}
-
-fn edit_eir<F: FnOnce(&mut EnemiesWithinReach, Entity)>(
-    id_1: Entity,
-    id_2: Entity,
-    q_eir: &mut Query<&mut EnemiesWithinReach>,
-    q_tower_sight: &Query<&ChildOf, With<TowerSightSensor>>,
-    f: F,
-) {
-    for (tower_sight_id, enemy_id) in [(id_1, id_2), (id_2, id_1)] {
-        if let Ok(ts_child_of) = q_tower_sight.get(tower_sight_id)
-            && let Ok(mut eir) = q_eir.get_mut(ts_child_of.parent())
-        {
-            f(&mut eir, enemy_id);
-            return;
+    let mut update = |a, b, entering| {
+        for (sensor, enemy) in [(a, b), (b, a)] {
+            if let Ok(tower) = sensors.get(sensor)
+                && let Ok(mut reach) = towers.get_mut(tower.parent())
+            {
+                if entering {
+                    reach.0.insert(enemy);
+                } else {
+                    reach.0.remove(&enemy);
+                }
+                break;
+            }
         }
+    };
+    for ev in started.read() {
+        update(ev.collider1, ev.collider2, true);
     }
-}
-
-pub(super) fn on_remove_despawned_enemies_from_ewr_system(
-    mut evr: MessageReader<OnEnemyDespawnEvent>,
-    mut q_ewr: Query<&mut EnemiesWithinReach>,
-) {
-    for ev in evr.read() {
-        for mut ewr in q_ewr.iter_mut() {
-            ewr.0.remove(&ev.0);
+    for ev in ended.read() {
+        update(ev.collider1, ev.collider2, false);
+    }
+    for enemy in despawned.read() {
+        for mut reach in &mut towers {
+            reach.0.remove(&enemy);
         }
     }
 }

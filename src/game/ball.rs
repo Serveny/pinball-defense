@@ -1,9 +1,9 @@
-use super::EventState;
 use super::GameState;
 use super::audio::SoundEvent;
 use super::controls::KeyboardControls;
 use super::enemy::Enemy;
 use super::events::collision::GameLayer;
+use super::events_active;
 use super::extra::effects::BonusBall;
 use super::extra::{ActiveEffects, ExtraFieldKind};
 use super::health::ChangeHealthEvent;
@@ -19,38 +19,25 @@ use bevy::shape::Sphere;
 use moonshine_save::prelude::Save;
 use std::ops::Range;
 
-pub struct BallPlugin;
-
 pub(super) const BALL_RADIUS: f32 = 0.02;
 
-impl Plugin for BallPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_message::<OnBallDespawnEvent>()
-            .add_message::<CollisionWithBallEvent>()
-            .add_message::<NudgeEvent>()
-            .register_type::<PinBall>()
-            .add_systems(
-                Update,
-                (
-                    reattach_ball_system,
-                    ball_reset_system,
-                    clamp_ball_speed_system,
-                    nudge_system,
-                    enemy_ball_overlap_system,
-                    ball_tint_system,
-                )
-                    .run_if(in_state(GameState::Ingame)),
+pub fn plugin(app: &mut App) {
+    app.add_message::<CollisionWithBallEvent>()
+        .add_message::<NudgeEvent>()
+        .register_type::<PinBall>()
+        .add_systems(
+            Update,
+            (
+                reattach_ball_system,
+                ball_reset_system,
+                clamp_ball_speed_system,
+                nudge_system,
+                enemy_ball_overlap_system,
+                ball_tint_system,
             )
-            .add_systems(
-                Update,
-                (
-                    on_ball_despawn_system,
-                    on_collision_with_ball_system,
-                    on_wall_collision_system,
-                )
-                    .run_if(in_state(EventState::Active)),
-            );
-    }
+                .run_if(in_state(GameState::Ingame)),
+        )
+        .add_systems(Update, on_collision_with_ball_system.run_if(events_active));
 }
 
 #[derive(Component, Reflect)]
@@ -105,9 +92,6 @@ fn ball_view_bundle(
     )
 }
 
-#[derive(Message)]
-pub struct OnBallDespawnEvent;
-
 const X_RANGE: Range<f32> = -1.3..1.3;
 const Y_RANGE: Range<f32> = -0.72..0.72;
 const HIT_Y_RANGE: Range<f32> = -0.2..0.12;
@@ -147,11 +131,13 @@ fn reattach_ball_system(
 
 fn ball_reset_system(
     mut cmds: Commands,
-    mut evw: MessageWriter<OnBallDespawnEvent>,
+    mut menu: MessageWriter<PinballMenuEvent>,
+    mut sounds: MessageWriter<SoundEvent>,
     mut health_ev: MessageWriter<ChangeHealthEvent>,
     q_ball: Query<(Entity, &Transform, Option<&BonusBall>), With<PinBall>>,
     q_life_bar: Query<Entity, With<LifeBar>>,
 ) {
+    let mut remaining = q_ball.iter().len();
     for (entity, transform, bonus) in q_ball.iter() {
         let ball_pos = transform.translation;
         if !X_RANGE.contains(&ball_pos.x) || !Y_RANGE.contains(&ball_pos.y) {
@@ -160,23 +146,22 @@ fn ball_reset_system(
                 && HIT_Y_RANGE.contains(&ball_pos.y)
                 && let Ok(lifebar_id) = q_life_bar.single()
             {
-                health_ev.write(ChangeHealthEvent::new(lifebar_id, -10., None));
+                health_ev.write(ChangeHealthEvent::new(lifebar_id, -10.));
             }
             log!("🎱 Despawn ball");
             cmds.entity(entity).try_despawn();
-            evw.write(OnBallDespawnEvent);
+            remaining -= 1;
+            if remaining == 0 {
+                menu.write(PinballMenuEvent::Deactivate);
+                sounds.write(SoundEvent::BallHitsEnd);
+            }
         }
     }
 }
 
 pub(crate) fn clamp_ball_speed_system(mut q_ball: Query<&mut LinearVelocity, With<PinBall>>) {
     for mut velocity in q_ball.iter_mut() {
-        let speed = velocity.length();
-        if speed > MAX_BALL_SPEED {
-            let scale = MAX_BALL_SPEED / speed;
-            velocity.x *= scale;
-            velocity.y *= scale;
-        }
+        velocity.0 = velocity.clamp_length_max(MAX_BALL_SPEED);
     }
 }
 
@@ -197,21 +182,6 @@ fn nudge_system(
 #[derive(Message)]
 pub struct NudgeEvent;
 
-fn on_ball_despawn_system(
-    mut evr: MessageReader<OnBallDespawnEvent>,
-    mut pm_status_ev: MessageWriter<PinballMenuEvent>,
-    mut sound_ev: MessageWriter<SoundEvent>,
-    q_ball: Query<(), With<PinBall>>,
-) {
-    if evr.read().next().is_some() {
-        // ponytail: counts the draining ball too; menu stays active while any other ball remains
-        if q_ball.iter().count() <= 1 {
-            pm_status_ev.write(PinballMenuEvent::Deactivate);
-            sound_ev.write(SoundEvent::BallHitsEnd);
-        }
-    }
-}
-
 #[derive(Message, Debug)]
 pub struct CollisionWithBallEvent(pub Entity, pub Entity);
 
@@ -219,6 +189,7 @@ pub(super) fn on_collision_with_ball_system(
     mut coll_ev: MessageReader<CollisionStart>,
     mut coll_with_ball_ev: MessageWriter<CollisionWithBallEvent>,
     mut points_ev: MessageWriter<PointsEvent>,
+    mut sounds: MessageWriter<SoundEvent>,
     q_ball: Query<(Entity, &Transform), With<PinBall>>,
     q_frame: Query<Entity, With<WorldFrame>>,
     q_points: Query<&BallCollisionPoints>,
@@ -232,23 +203,12 @@ pub(super) fn on_collision_with_ball_system(
             continue;
         };
         coll_with_ball_ev.write(CollisionWithBallEvent(ball_id, other_id));
-        if !q_frame.contains(other_id)
-            && let Ok(points) = q_points.get(other_id)
+        if q_frame.contains(other_id) {
+            sounds.write(SoundEvent::BallHitsWall);
+        } else if let Ok(points) = q_points.get(other_id)
             && let Ok((_, ball_tf)) = q_ball.get(ball_id)
         {
             points_ev.write(PointsEvent::with_points(points.0, ball_tf.translation));
-        }
-    }
-}
-
-fn on_wall_collision_system(
-    mut evr: MessageReader<CollisionWithBallEvent>,
-    mut sound_ev: MessageWriter<SoundEvent>,
-    q_wall: Query<Entity, With<WorldFrame>>,
-) {
-    for ev in evr.read() {
-        if q_wall.contains(ev.1) {
-            sound_ev.write(SoundEvent::BallHitsWall);
         }
     }
 }
@@ -261,6 +221,7 @@ pub(super) fn enemy_ball_overlap_system(
     q_enemy: Query<(&Transform, &Collider, Entity), With<Enemy>>,
     mut coll_with_ball_ev: MessageWriter<CollisionWithBallEvent>,
 ) {
+    prev_overlapping.retain(|id, _| q_ball.contains(*id));
     for (ball_id, ball_tf) in q_ball.iter() {
         let prev = prev_overlapping.entry(ball_id).or_default();
         let mut now_overlapping = HashSet::new();

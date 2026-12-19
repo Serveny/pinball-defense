@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use bevy::input::mouse::MouseMotion;
+use bevy::input::mouse::AccumulatedMouseMotion;
 
 #[derive(Component)]
 pub(super) struct LookDirection {
@@ -9,113 +9,35 @@ pub(super) struct LookDirection {
 
 impl Default for LookDirection {
     fn default() -> Self {
-        LookDirection {
-            yaw: -90.0,
-            pitch: 0.0,
+        Self {
+            yaw: -90.,
+            pitch: 0.,
         }
     }
 }
 
-#[derive(Resource)]
-pub(super) struct FpsCamSettings {
-    pub move_speed: f32,
-    pub mouse_sensitivity: f32,
-    pub stick_sensitivity: f32,
-}
-
-impl Default for FpsCamSettings {
-    fn default() -> Self {
-        FpsCamSettings {
-            move_speed: 1.,
-            mouse_sensitivity: 0.1,
-            stick_sensitivity: 1.,
-        }
-    }
-}
-
-pub(super) fn on_keyboard_mouse_motion_system(
-    mut evr: MessageReader<MouseMotion>,
-    mut query: Query<(&mut Transform, &mut LookDirection)>,
-    key_input: Res<ButtonInput<KeyCode>>,
+pub(super) fn move_camera(
+    camera: Single<(&mut Transform, &mut LookDirection)>,
+    mouse: Res<AccumulatedMouseMotion>,
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
     time: Res<Time>,
-    settings: Res<FpsCamSettings>,
 ) {
-    // Handle mouse movement to rotate the camera
-    let mut delta_look = Vec2::default();
-    evr.read()
-        .for_each(|ev| delta_look += Vec2::new(ev.delta.x, ev.delta.y));
-
-    // Handle keyboard input to move the camera
-    let delta_move = Vec2::new(
-        f32::from(i8::from(key_input.pressed(KeyCode::KeyW)))
-            - f32::from(i8::from(key_input.pressed(KeyCode::KeyS))),
-        f32::from(i8::from(key_input.pressed(KeyCode::KeyA)))
-            - f32::from(i8::from(key_input.pressed(KeyCode::KeyD))),
+    let axis = |plus, minus| f32::from(keys.pressed(plus)) - f32::from(keys.pressed(minus));
+    let mut movement = Vec2::new(
+        axis(KeyCode::KeyD, KeyCode::KeyA),
+        axis(KeyCode::KeyW, KeyCode::KeyS),
     );
-
-    query.iter_mut().for_each(|(mut transform, mut cam)| {
-        look_and_move_in_direction(
-            &mut transform,
-            &mut cam,
-            delta_look,
-            delta_move,
-            time.delta_secs(),
-            settings.mouse_sensitivity,
-            settings.move_speed,
-        );
-    });
-}
-
-pub(super) fn gamepad_input(
-    mut q_look: Query<(&mut Transform, &mut LookDirection)>,
-    time: Res<Time>,
-    settings: Res<FpsCamSettings>,
-    gamepads: Query<&Gamepad>,
-) {
-    for gamepad in gamepads.iter() {
-        // Rotate
-        if let (Some(lx), Some(ly), Some(rx), Some(ry)) = (
-            gamepad.get(GamepadAxis::LeftStickX),
-            gamepad.get(GamepadAxis::LeftStickY),
-            gamepad.get(GamepadAxis::RightStickX),
-            gamepad.get(GamepadAxis::RightStickY),
-        ) {
-            q_look.iter_mut().for_each(|(mut transform, mut cam)| {
-                look_and_move_in_direction(
-                    &mut transform,
-                    &mut cam,
-                    Vec2::new(rx, -ry),
-                    Vec2::new(ly, -lx),
-                    time.delta_secs(),
-                    settings.stick_sensitivity,
-                    settings.move_speed,
-                );
-            });
-        }
+    let mut look = mouse.delta * 0.1;
+    for pad in &pads {
+        movement += pad.left_stick();
+        look += pad.right_stick() * Vec2::new(1., -1.);
     }
-}
-
-fn look_and_move_in_direction(
-    transform: &mut Transform,
-    direction: &mut LookDirection,
-    delta_look: Vec2,
-    delta_move: Vec2,
-    delta_seconds: f32,
-    sensitivity: f32,
-    move_speed: f32,
-) {
-    // Handle mouse movement to rotate the camera
-    direction.yaw -= delta_look.x * sensitivity;
-    direction.pitch += (delta_look.y * sensitivity).clamp(-89., 89.);
-
-    // Rotate the camera using yaw and pitch
-    transform.rotation = Quat::from_axis_angle(Vec3::Z, direction.yaw.to_radians())
-        * Quat::from_axis_angle(-Vec3::X, direction.pitch.to_radians());
-
-    // Handle keyboard input to move the camera
-    if delta_move.x != 0. || delta_move.y != 0. {
-        let direction =
-            transform.rotation * Vec3::new(-delta_move.y, 0., -delta_move.x).normalize();
-        transform.translation += direction * move_speed * delta_seconds;
-    }
+    let (mut transform, mut direction) = camera.into_inner();
+    direction.yaw -= look.x;
+    direction.pitch += look.y.clamp(-89., 89.);
+    transform.rotation = Quat::from_rotation_z(direction.yaw.to_radians())
+        * Quat::from_rotation_x(-direction.pitch.to_radians());
+    let offset = transform.rotation * Vec3::new(movement.x, 0., -movement.y).normalize_or_zero();
+    transform.translation += offset * time.delta_secs();
 }

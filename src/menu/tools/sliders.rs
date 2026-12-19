@@ -1,8 +1,6 @@
-use crate::menu::settings::SettingsMenuState;
 use crate::prelude::*;
-use crate::settings::{GraphicsSettings, SoundSettings};
+use crate::settings::SoundSettings;
 use crate::utils::GameColor;
-use crate::utils::reflect::set_field;
 use bevy::ecs::observer::On;
 use bevy::input_focus::InputFocus;
 use bevy::input_focus::tab_navigation::TabIndex;
@@ -16,7 +14,7 @@ use bevy::ui_widgets::{
 
 const THUMB_SIZE: f32 = 30.;
 
-pub fn scene(prop_i: usize, init_val: f32) -> impl Scene {
+pub fn scene(init_val: f32, field: fn(&mut SoundSettings) -> &mut f32) -> impl Scene {
     bsn! {
         Name::new("Slider")
         Node {
@@ -39,20 +37,8 @@ pub fn scene(prop_i: usize, init_val: f32) -> impl Scene {
         TabIndex(0)
         AutoDirectionalNavigation
         on(slider_self_update)
-        on(move |change: On<ValueChange<f32>>,
-              menu_state: Res<State<SettingsMenuState>>,
-              mut g_sett: ResMut<GraphicsSettings>,
-              mut s_sett: ResMut<SoundSettings>| {
-            let val = change.value;
-            match **menu_state {
-                SettingsMenuState::Sound => {
-                    set_field(&mut *s_sett, prop_i, Box::new(val));
-                }
-                SettingsMenuState::Graphics => {
-                    set_field(&mut *g_sett, prop_i, Box::new(val));
-                }
-                _ => (),
-            }
+        on(move |change: On<ValueChange<f32>>, mut settings: ResMut<SoundSettings>| {
+            *field(&mut settings) = change.value;
         })
         Children [
             Name::new("Slider Track")
@@ -92,39 +78,21 @@ pub fn scene(prop_i: usize, init_val: f32) -> impl Scene {
     }
 }
 
-pub fn spawn(p: &mut ChildSpawnerCommands, prop_i: usize, init_val: f32) {
-    p.spawn_empty().apply_scene(scene(prop_i, init_val));
-}
-
-pub fn update_thumb_position(
-    q_sliders: Query<(Entity, &SliderValue, &SliderRange), With<Slider>>,
-    children: Query<&Children>,
-    mut thumbs: Query<&mut Node, With<SliderThumb>>,
-) {
-    for (slider_ent, value, range) in q_sliders.iter() {
-        let percent = range.thumb_position(value.0) * 100.;
-        for child in children.iter_descendants(slider_ent) {
-            if let Ok(mut node) = thumbs.get_mut(child) {
-                node.left = Val::Percent(percent);
-            }
-        }
-    }
-}
-
-pub fn update_thumb_style(
+pub fn update_thumbs(
     focus: Res<InputFocus>,
-    q_sliders: Query<(Entity, &Hovered, Has<Pressed>), With<Slider>>,
+    sliders: Query<(Entity, &SliderValue, &SliderRange, &Hovered, Has<Pressed>), With<Slider>>,
     children: Query<&Children>,
-    mut thumbs: Query<&mut BorderColor, With<SliderThumb>>,
+    mut thumbs: Query<(&mut Node, &mut BorderColor), With<SliderThumb>>,
 ) {
-    for (slider_ent, hovered, pressed) in q_sliders.iter() {
-        let color = if pressed || hovered.0 || focus.get() == Some(slider_ent) {
+    for (id, value, range, hovered, pressed) in &sliders {
+        let color = if pressed || hovered.0 || focus.get() == Some(id) {
             GameColor::WHITE
         } else {
             GameColor::GOLD
         };
-        for child in children.iter_descendants(slider_ent) {
-            if let Ok(mut border) = thumbs.get_mut(child) {
+        for child in children.iter_descendants(id) {
+            if let Ok((mut node, mut border)) = thumbs.get_mut(child) {
+                node.left = Val::Percent(range.thumb_position(value.0) * 100.);
                 border.set_all(color);
             }
         }

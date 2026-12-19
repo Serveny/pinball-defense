@@ -18,13 +18,9 @@ fn model(kinds: &[Clip]) -> EnemyModel {
         graph: Handle::default(),
         clips,
         config: ModelConfig {
-            clips: Vec::new(),
             scale: 2.0,
-            ground_offset: -0.04,
-            orientation: Quat::IDENTITY,
             walk_speed: 0.1,
-            curve_speed: 0.5,
-            turn_speed: 1.0,
+            ..EnemyKind::Normal.model()
         },
     }
 }
@@ -33,29 +29,31 @@ fn models(model: EnemyModel) -> EnemyModels {
     EnemyModels(HashMap::from([(EnemyKind::Normal, model)]))
 }
 
-fn visual(owner: Entity) -> EnemyVisual {
-    EnemyVisual {
-        owner,
-        kind: EnemyKind::Normal,
-        previous_position: Vec3::ZERO,
-        heading: 0.0,
-        phase: 0.0,
-        speed: 0.0,
-        yaw_speed: 0.0,
-    }
-}
-
-fn weight(weights: &[(Clip, f32)], kind: Clip) -> f32 {
-    weights
-        .iter()
-        .find(|(clip, _)| *clip == kind)
-        .map_or(0.0, |(_, value)| *value)
+fn spawn_visual(world: &mut World, x: f32, players: Vec<Entity>) -> Entity {
+    let actor = world
+        .spawn((
+            Enemy::new(1, EnemyKind::Normal),
+            Transform::from_xyz(x, 0., 0.),
+        ))
+        .id();
+    world
+        .spawn((
+            ChildOf(actor),
+            EnemyVisual {
+                players,
+                ..default()
+            },
+            Transform::default(),
+        ))
+        .id()
 }
 
 #[test]
 fn loaded_enemy_attaches_one_visual_and_preserves_position() {
     let mut app = App::new();
     app.insert_resource(models(model(&[Clip::Walk])))
+        .init_resource::<Assets<bevy_hanabi::EffectAsset>>()
+        .init_resource::<EnemyFxAssets>()
         .add_systems(Update, attach_models);
     let position = Vec3::new(0.3, 0.4, 0.002);
     let enemy = app
@@ -74,7 +72,7 @@ fn loaded_enemy_attaches_one_visual_and_preserves_position() {
     assert_eq!(children.len(), 1);
     let child = children[0];
     let attached = world.get::<EnemyVisual>(child).unwrap();
-    assert_eq!(attached.owner, enemy);
+    assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), enemy);
     assert_eq!(attached.previous_position, position);
     assert!(world.get::<WorldAssetRoot>(child).is_some());
 }
@@ -82,42 +80,18 @@ fn loaded_enemy_attaches_one_visual_and_preserves_position() {
 #[test]
 fn independent_motion_scales_phase_and_pauses_without_advancing() {
     let mut app = App::new();
-    let mut time = Time::<()>::default();
-    time.advance_by(Duration::from_secs_f32(0.5));
-    app.insert_resource(time)
+    app.init_resource::<Time>()
         .insert_resource(models(model(&[Clip::Walk])))
         .add_systems(Update, update_motion);
-    let slow = app
-        .world_mut()
-        .spawn((
-            Enemy::new(1, EnemyKind::Normal),
-            Transform::from_xyz(0.1, 0.0, 0.0),
-        ))
-        .id();
-    let fast = app
-        .world_mut()
-        .spawn((
-            Enemy::new(1, EnemyKind::Normal),
-            Transform::from_xyz(0.2, 0.0, 0.0),
-        ))
-        .id();
-    let slow_visual = app
-        .world_mut()
-        .spawn((visual(slow), Transform::default()))
-        .id();
-    let fast_visual = app
-        .world_mut()
-        .spawn((visual(fast), Transform::default()))
-        .id();
-    app.update();
-    assert!((app.world().get::<EnemyVisual>(slow_visual).unwrap().phase - 0.25).abs() < 1e-6);
-    assert!((app.world().get::<EnemyVisual>(fast_visual).unwrap().phase - 0.5).abs() < 1e-6);
-    app.world_mut()
-        .resource_mut::<Time>()
-        .advance_by(Duration::ZERO);
-    app.update();
-    assert!((app.world().get::<EnemyVisual>(slow_visual).unwrap().phase - 0.25).abs() < 1e-6);
-    assert!((app.world().get::<EnemyVisual>(fast_visual).unwrap().phase - 0.5).abs() < 1e-6);
+    let slow = spawn_visual(app.world_mut(), 0.1, Vec::new());
+    let fast = spawn_visual(app.world_mut(), 0.2, Vec::new());
+    for dt in [Duration::from_secs_f32(0.5), Duration::ZERO] {
+        app.world_mut().resource_mut::<Time>().advance_by(dt);
+        app.update();
+        let phase = |id| app.world().get::<EnemyVisual>(id).unwrap().phase;
+        assert!((phase(slow) - 0.25).abs() < 1e-6);
+        assert!((phase(fast) - 0.5).abs() < 1e-6);
+    }
 }
 
 #[test]
@@ -130,37 +104,21 @@ fn shared_model_keeps_player_blends_independent() {
     time.advance_by(Duration::from_secs(1));
     app.insert_resource(time)
         .insert_resource(models(model))
-        .add_systems(Update, animate);
-    let owner = app.world_mut().spawn_empty().id();
-    let mut walking = visual(owner);
-    walking.speed = 0.2;
-    walking.phase = 0.25;
-    let moving = app.world_mut().spawn(walking).id();
-    let stopped = app.world_mut().spawn(visual(owner)).id();
-    let mut players = Vec::new();
-    for entity in [moving, stopped] {
+        .add_systems(Update, update_motion);
+    let players = [0.2, 0.].map(|x| {
         let mut player = AnimationPlayer::default();
         player.play(walk).repeat().pause().set_weight(1.0);
         player.play(idle).repeat().pause().set_weight(0.0);
-        players.push(
-            app.world_mut()
-                .spawn((LocomotionPlayer(entity), player))
-                .id(),
-        );
-    }
+        let id = app.world_mut().spawn(player).id();
+        spawn_visual(app.world_mut(), x, vec![id]);
+        id
+    });
     app.update();
-    let mut moving = app
-        .world_mut()
-        .get_mut::<AnimationPlayer>(players[0])
-        .unwrap();
-    assert!(moving.play(walk).weight() > 0.99);
-    assert!(moving.play(idle).weight() < 0.01);
-    let mut stopped = app
-        .world_mut()
-        .get_mut::<AnimationPlayer>(players[1])
-        .unwrap();
-    assert!(stopped.play(walk).weight() < 0.01);
-    assert!(stopped.play(idle).weight() > 0.99);
+    for (id, active, inactive) in [(players[0], walk, idle), (players[1], idle, walk)] {
+        let mut player = app.world_mut().get_mut::<AnimationPlayer>(id).unwrap();
+        assert!(player.play(active).weight() > 0.99);
+        assert!(player.play(inactive).weight() < 0.01);
+    }
 }
 
 #[test]
@@ -168,47 +126,24 @@ fn frost_restores_each_material_original_color() {
     let mut app = App::new();
     let mut materials = Assets::<StandardMaterial>::default();
     let colors = [Color::srgb(0.2, 0.1, 0.05), Color::srgb(0.8, 0.02, 0.01)];
-    let handles: Vec<_> = colors
-        .iter()
-        .map(|&color| {
-            materials.add(StandardMaterial {
-                base_color: color,
-                ..default()
-            })
-        })
-        .collect();
+    let handles = colors.map(|color| materials.add(StandardMaterial::from(color)));
+    let mut effects = ActiveEffects::default();
+    effects.activate(ExtraFieldKind::SlowDown, 1.);
     app.insert_resource(materials)
-        .insert_resource(ActiveEffects {
-            slow_until: 1.0,
-            ..default()
-        })
+        .insert_resource(effects)
         .insert_resource(IngameTime::default())
         .add_systems(Update, tint_models);
-    app.world_mut().spawn(ModelMaterials(
-        handles.iter().cloned().zip(colors).collect(),
-    ));
-    app.update();
-    for handle in &handles {
-        assert_eq!(
-            app.world()
-                .resource::<Assets<StandardMaterial>>()
-                .get(handle)
-                .unwrap()
-                .base_color,
-            FREEZE_TINT
-        );
-    }
-    **app.world_mut().resource_mut::<IngameTime>() = 1.0;
-    app.update();
     for (handle, color) in handles.iter().zip(colors) {
-        assert_eq!(
-            app.world()
-                .resource::<Assets<StandardMaterial>>()
-                .get(handle)
-                .unwrap()
-                .base_color,
-            color
-        );
+        app.world_mut()
+            .spawn((MeshMaterial3d(handle.clone()), OriginalColor(color)));
+    }
+    for (time, expected) in [(0., [FREEZE_TINT; 2]), (1., colors)] {
+        **app.world_mut().resource_mut::<IngameTime>() = time;
+        app.update();
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        for (handle, color) in handles.iter().zip(expected) {
+            assert_eq!(materials.get(handle).unwrap().base_color, color);
+        }
     }
 }
 
@@ -216,7 +151,7 @@ fn frost_restores_each_material_original_color() {
 fn missing_optional_clips_fall_back_to_walk() {
     let model = model(&[Clip::Walk]);
     for (speed, yaw) in [(0.0, 0.0), (0.0, 2.0), (0.2, 2.0), (0.2, -2.0)] {
-        let weights = clip_weights(&model, speed, yaw);
+        let (_, weights) = model.animation(speed, yaw);
         assert!((weight(&weights, Clip::Walk) - 1.0).abs() < 1e-6);
         assert!((weights.iter().map(|(_, value)| value).sum::<f32>() - 1.0).abs() < 1e-6);
     }
@@ -232,15 +167,17 @@ fn curve_weights_follow_turn_sign_and_relative_speed() {
         Clip::TurnLeft,
         Clip::TurnRight,
     ]);
-    let left = clip_weights(&model, 0.2, 0.25);
-    let right = clip_weights(&model, 0.2, -0.25);
-    let fast = clip_weights(&model, 0.4, 0.25);
-    assert!((weight(&left, Clip::WalkLeft) - 0.5).abs() < 1e-6);
-    assert!((weight(&right, Clip::WalkRight) - 0.5).abs() < 1e-6);
-    assert!((weight(&fast, Clip::WalkLeft) - 0.25).abs() < 1e-6);
-    assert!((weight(&clip_weights(&model, 0.0, 0.0), Clip::Idle) - 1.0).abs() < 1e-6);
-    assert!((weight(&clip_weights(&model, 0.0, 0.2), Clip::TurnLeft) - 1.0).abs() < 1e-6);
-    assert!((weight(&clip_weights(&model, 0.0, -0.2), Clip::TurnRight) - 1.0).abs() < 1e-6);
+    for (speed, yaw, kind, expected) in [
+        (0.2, 0.25, Clip::WalkLeft, 0.5),
+        (0.2, -0.25, Clip::WalkRight, 0.5),
+        (0.4, 0.25, Clip::WalkLeft, 0.25),
+        (0., 0., Clip::Idle, 1.),
+        (0., 0.2, Clip::TurnLeft, 1.),
+        (0., -0.2, Clip::TurnRight, 1.),
+    ] {
+        let (_, weights) = model.animation(speed, yaw);
+        assert!((weight(&weights, kind) - expected).abs() < 1e-6);
+    }
 }
 
 #[test]

@@ -1,39 +1,23 @@
 use super::{
-    EventState, GameState,
-    analog_counter::AnalogCounterSetEvent,
+    GameState, events_active,
     light::{FlashLight, LevelUpLamp},
     wave::{Wave, WaveStartedEvent},
 };
 use crate::prelude::*;
-use std::time::Duration;
 
-pub struct LevelPlugin;
-
-impl Plugin for LevelPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_message::<PointsEvent>()
-            .add_message::<LevelUpEvent>()
-            .register_type::<PointHub>()
-            .register_type::<LevelHub>()
-            .add_systems(OnEnter(GameState::Init), init_resources)
-            .add_systems(
-                Update,
-                (
-                    level_up_system,
-                    update_points_counter_system,
-                    update_level_counter_system,
-                    level_up_animation_system,
-                )
-                    .run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (on_add_points_system, on_level_up_lamp).run_if(in_state(EventState::Active)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.add_message::<PointsEvent>()
+        .add_message::<LevelUpEvent>()
+        .register_type::<PointHub>()
+        .register_type::<LevelHub>()
+        .add_systems(OnEnter(GameState::Init), init_resources)
+        .add_systems(
+            Update,
+            (level_up_system, level_up_animation_system).run_if(in_state(GameState::Ingame)),
+        )
+        .add_systems(Update, on_add_points_system.run_if(events_active));
 }
 
-// Using insert_resource to reset previous resources of same type
 fn init_resources(mut cmds: Commands) {
     cmds.insert_resource(PointHub::default());
     cmds.insert_resource(LevelHub::default());
@@ -47,14 +31,6 @@ pub enum PointsKind {
     TowerBuild = 1000,
 }
 
-impl PointsKind {
-    fn points(self) -> Points {
-        self as Points
-    }
-}
-
-const POINT_FACTOR: u32 = 1;
-
 #[derive(Message, Clone, Copy)]
 pub struct PointsEvent {
     pub points: Points,
@@ -64,16 +40,13 @@ pub struct PointsEvent {
 impl PointsEvent {
     pub fn new(kind: PointsKind, pos: Vec3) -> Self {
         Self {
-            points: kind.points() * POINT_FACTOR,
+            points: kind as Points,
             pos,
         }
     }
 
     pub fn with_points(points: Points, pos: Vec3) -> Self {
-        Self {
-            points: points * POINT_FACTOR,
-            pos,
-        }
+        Self { points, pos }
     }
 }
 
@@ -125,79 +98,30 @@ fn level_up_system(
     }
 }
 
-#[derive(Resource)]
-pub struct PointCounterId(pub Entity);
-
-impl Default for PointCounterId {
-    fn default() -> Self {
-        Self(Entity::from_bits(0))
-    }
-}
-
-fn update_points_counter_system(
-    points: Res<PointHub>,
-    mut ac_set_ev: MessageWriter<AnalogCounterSetEvent>,
-    pc_id: Res<PointCounterId>,
-) {
-    if points.is_changed() {
-        ac_set_ev.write(AnalogCounterSetEvent::new(pc_id.0, points.0));
-    }
-}
-
-#[derive(Resource)]
-pub struct LevelCounterId(pub Entity);
-
-impl Default for LevelCounterId {
-    fn default() -> Self {
-        Self(Entity::from_bits(0))
-    }
-}
-
-fn update_level_counter_system(
-    level: Res<LevelHub>,
-    mut ac_set_ev: MessageWriter<AnalogCounterSetEvent>,
-    lc_id: Res<LevelCounterId>,
-) {
-    if level.is_changed() {
-        ac_set_ev.write(AnalogCounterSetEvent::new(lc_id.0, level.level));
-    }
-}
-
 #[derive(Component)]
 struct LevelUpAnimation(Timer);
 
-fn on_level_up_lamp(
-    mut cmds: Commands,
-    mut q_lvl_up_lamp: Query<(Entity, &mut Visibility), With<LevelUpLamp>>,
-    mut wave_started_ev: MessageReader<WaveStartedEvent>,
-) {
-    for WaveStartedEvent { .. } in wave_started_ev.read() {
-        let Ok((lamp_id, mut visi)) = q_lvl_up_lamp.single_mut() else {
-            return;
-        };
-        *visi = Visibility::Inherited;
-        cmds.entity(lamp_id)
-            .insert(FlashLight)
-            .insert(LevelUpAnimation(Timer::new(
-                Duration::from_secs(4),
-                TimerMode::Once,
-            )));
-    }
-}
-
 fn level_up_animation_system(
     mut cmds: Commands,
-    mut q_anim: Query<(Entity, &mut Visibility, &mut LevelUpAnimation)>,
+    mut lamps: Query<(Entity, &mut Visibility, Option<&mut LevelUpAnimation>), With<LevelUpLamp>>,
+    mut waves: MessageReader<WaveStartedEvent>,
     time: Res<Time>,
 ) {
-    for (lamp_id, mut visi, mut anim) in &mut q_anim {
-        if anim.0.is_finished() {
-            *visi = Visibility::Hidden;
-            cmds.entity(lamp_id)
-                .remove::<FlashLight>()
-                .remove::<LevelUpAnimation>();
+    let Ok((id, mut visibility, animation)) = lamps.single_mut() else {
+        return;
+    };
+    if waves.read().count() > 0 {
+        *visibility = Visibility::Inherited;
+        cmds.entity(id).insert((
+            FlashLight,
+            LevelUpAnimation(Timer::from_seconds(4., TimerMode::Once)),
+        ));
+    } else if let Some(mut animation) = animation {
+        if animation.0.is_finished() {
+            *visibility = Visibility::Hidden;
+            cmds.entity(id).remove::<(FlashLight, LevelUpAnimation)>();
         } else {
-            anim.0.tick(time.delta());
+            animation.0.tick(time.delta());
         }
     }
 }

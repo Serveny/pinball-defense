@@ -17,15 +17,11 @@ pub const SAVE_DIR: &str = "saves";
 #[derive(Resource)]
 pub struct PendingLoad(pub PathBuf);
 
-pub struct SavePlugin;
-
-impl Plugin for SavePlugin {
-    fn build(&self, app: &mut App) {
-        app.add_observer(save_on_default_event)
-            .add_observer(load_on_default_event)
-            .register_type::<RelEntity>()
-            .add_systems(Update, apply_pending_load.run_if(in_state(GameState::Init)));
-    }
+pub fn plugin(app: &mut App) {
+    app.add_observer(save_on_default_event)
+        .add_observer(load_on_default_event)
+        .register_type::<RelEntity>()
+        .add_systems(Update, apply_pending_load.run_if(in_state(GameState::Init)));
 }
 
 fn apply_pending_load(mut cmds: Commands, pending: Option<Res<PendingLoad>>) {

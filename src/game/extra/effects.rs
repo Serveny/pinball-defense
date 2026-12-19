@@ -1,13 +1,11 @@
-use super::ExtraFieldFireEvent;
-use super::ExtraFieldKind;
-use super::field::lane_occupied;
+use super::{ExtraFieldFireEvent, ExtraFieldKind};
 use crate::game::IngameTime;
 use crate::game::audio::SoundEvent;
 use crate::game::ball::{self, PinBall};
 use crate::game::ball_starter::{BallSpawn, BallStarterState};
 use crate::game::cfg::CONFIG;
-use crate::game::enemy::Enemy;
 use crate::prelude::*;
+use bevy::platform::collections::HashMap;
 use moonshine_save::prelude::Save;
 
 const EFFECT_SECS: f32 = 10.;
@@ -28,27 +26,18 @@ pub(super) fn on_extra_field_fire_system(
     q_ball: Query<&Transform, With<PinBall>>,
 ) {
     for ExtraFieldFireEvent(kind) in evr.read() {
-        match kind {
-            ExtraFieldKind::SlowDown => effects.slow_until = **ig_time + EFFECT_SECS,
-            ExtraFieldKind::DoubleUpgradePoints => {
-                effects.double_upgrade_points_until = **ig_time + EFFECT_SECS;
-            }
-            ExtraFieldKind::InstaKill => effects.insta_kill_until = **ig_time + EFFECT_SECS,
-            ExtraFieldKind::ExtraBall => effects.extra_ball_until = **ig_time + EFFECT_SECS,
-        }
-        if let ExtraFieldKind::ExtraBall = kind {
-            let balls: Vec<Vec3> = q_ball.iter().map(|tf| tf.translation).collect();
-            if lane_occupied(ball_spawn.0, &balls) {
-                // ponytail: skipped spawn when lane occupied; queue if it matters in playtesting
-                log!("🚫 Extra ball skipped: lane occupied");
-            } else {
-                let ball_id = ball::spawn(&mut cmds, &mut meshes, &mut materials, ball_spawn.0);
-                cmds.entity(ball_id).insert(BonusBall).remove::<Save>();
-                ball_starter_state.set(BallStarterState::AutoLaunch);
-                sound_ev.write(SoundEvent::ExtraFieldFire);
-            }
+        effects.activate(*kind, **ig_time + EFFECT_SECS);
+        if *kind == ExtraFieldKind::ExtraBall && !q_ball.iter().any(|tf| in_lane(tf.translation)) {
+            let ball_id = ball::spawn(&mut cmds, &mut meshes, &mut materials, ball_spawn.0);
+            cmds.entity(ball_id).insert(BonusBall).remove::<Save>();
+            ball_starter_state.set(BallStarterState::AutoLaunch);
+            sound_ev.write(SoundEvent::ExtraFieldFire);
         }
     }
+}
+
+fn in_lane(pos: Vec3) -> bool {
+    (0.9..=1.15).contains(&pos.x) && (0.55..=0.75).contains(&pos.y)
 }
 
 pub fn ball_damage(
@@ -57,46 +46,26 @@ pub fn ball_damage(
     enemy_max_health: f32,
     level: crate::game::level::Level,
 ) -> f32 {
-    let fraction = (CONFIG.ball_damage_fraction
-        + level as f32 * CONFIG.ball_damage_fraction_per_level)
-        .min(CONFIG.ball_damage_fraction_max);
-    let base = -enemy_max_health * fraction;
     if effects.is_active(now, ExtraFieldKind::InstaKill) {
-        -enemy_max_health
-    } else {
-        base
+        return -enemy_max_health;
     }
-}
-
-pub(super) fn slow_reapply_system(
-    effects: Res<ActiveEffects>,
-    ig_time: Res<IngameTime>,
-    mut q_enemy: Query<&mut Enemy>,
-) {
-    if !effects.is_active(**ig_time, ExtraFieldKind::SlowDown) {
-        return;
-    }
-    for mut enemy in q_enemy.iter_mut() {
-        enemy.slow_down(0.5);
-    }
+    let fraction =
+        CONFIG.ball_damage_fraction + level as f32 * CONFIG.ball_damage_fraction_per_level;
+    -enemy_max_health * fraction.min(CONFIG.ball_damage_fraction_max)
 }
 
 #[derive(Resource, Default)]
 pub struct ActiveEffects {
-    pub slow_until: f32,
-    pub double_upgrade_points_until: f32,
-    pub insta_kill_until: f32,
-    pub extra_ball_until: f32,
+    expires: HashMap<ExtraFieldKind, f32>,
 }
 
 impl ActiveEffects {
+    pub(in crate::game) fn activate(&mut self, kind: ExtraFieldKind, until: f32) {
+        self.expires.insert(kind, until);
+    }
+
     pub fn is_active(&self, now: f32, which: ExtraFieldKind) -> bool {
-        match which {
-            ExtraFieldKind::SlowDown => now < self.slow_until,
-            ExtraFieldKind::DoubleUpgradePoints => now < self.double_upgrade_points_until,
-            ExtraFieldKind::InstaKill => now < self.insta_kill_until,
-            ExtraFieldKind::ExtraBall => now < self.extra_ball_until,
-        }
+        self.expires.get(&which).is_some_and(|&until| now < until)
     }
 
     pub fn progress_amount(&self, now: f32, amount: f32) -> f32 {
@@ -113,15 +82,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extra_field_lane_occupied_guard() {
+        for (x, y) in [(0.9, 0.55), (1.15, 0.75)] {
+            assert!(in_lane(Vec3::new(x, y, 0.)));
+        }
+        assert!(in_lane(Vec3::new(1.02, 0.657, 0.)));
+        assert!(!in_lane(Vec3::ZERO));
+        assert!(!in_lane(Vec3::new(1.2, 0.657, 0.)));
+    }
+
+    #[test]
     fn extra_field_effect_active_boundary() {
         let mut effects = ActiveEffects::default();
         assert!(!effects.is_active(0.0, ExtraFieldKind::SlowDown));
-        effects.slow_until = 5.;
+        effects.activate(ExtraFieldKind::SlowDown, 5.);
         assert!(effects.is_active(4.9, ExtraFieldKind::SlowDown));
         assert!(!effects.is_active(5., ExtraFieldKind::SlowDown));
         assert!(!effects.is_active(5.1, ExtraFieldKind::SlowDown));
         assert!(!effects.is_active(4.9, ExtraFieldKind::ExtraBall));
-        effects.extra_ball_until = 5.;
+        effects.activate(ExtraFieldKind::ExtraBall, 5.);
         assert!(effects.is_active(4.9, ExtraFieldKind::ExtraBall));
         assert!(!effects.is_active(5., ExtraFieldKind::ExtraBall));
     }
@@ -129,25 +108,20 @@ mod tests {
     #[test]
     fn extra_field_ball_damage_modes() {
         let mut effects = ActiveEffects::default();
-        let base = |lvl: u8, max: f32| {
-            -(max
-                * (CONFIG.ball_damage_fraction
-                    + f32::from(lvl) * CONFIG.ball_damage_fraction_per_level)
-                    .min(CONFIG.ball_damage_fraction_max))
-        };
-        assert_eq!(ball_damage(&effects, 10., 300., 0), base(0, 300.));
-        effects.double_upgrade_points_until = 5.;
-        assert_eq!(ball_damage(&effects, 4.9, 300., 0), base(0, 300.));
-        effects.insta_kill_until = 20.;
+        let base = -300. * CONFIG.ball_damage_fraction;
+        assert_eq!(ball_damage(&effects, 10., 300., 0), base);
+        effects.activate(ExtraFieldKind::DoubleUpgradePoints, 5.);
+        assert_eq!(ball_damage(&effects, 4.9, 300., 0), base);
+        effects.activate(ExtraFieldKind::InstaKill, 20.);
         assert_eq!(ball_damage(&effects, 15., 300., 0), -300.);
-        assert_eq!(ball_damage(&effects, 20., 300., 0), base(0, 300.));
+        assert_eq!(ball_damage(&effects, 20., 300., 0), base);
     }
 
     #[test]
     fn double_upgrade_points_doubles_progress_amount() {
         let mut effects = ActiveEffects::default();
         assert_eq!(effects.progress_amount(4.9, 0.1), 0.1);
-        effects.double_upgrade_points_until = 5.;
+        effects.activate(ExtraFieldKind::DoubleUpgradePoints, 5.);
         assert_eq!(effects.progress_amount(4.9, 0.1), 0.2);
         assert_eq!(effects.progress_amount(5., 0.1), 0.1);
     }
@@ -155,15 +129,11 @@ mod tests {
     #[test]
     fn ball_damage_scales_with_level_and_caps() {
         let effects = ActiveEffects::default();
-        let expected = |lvl: u8| {
-            -(300.
-                * (CONFIG.ball_damage_fraction
-                    + f32::from(lvl) * CONFIG.ball_damage_fraction_per_level)
-                    .min(CONFIG.ball_damage_fraction_max))
-        };
-        assert_eq!(ball_damage(&effects, 10., 300., 0), expected(0));
-        assert_eq!(ball_damage(&effects, 10., 300., 3), expected(3));
-        assert_eq!(ball_damage(&effects, 10., 300., 20), expected(20));
-        assert!(expected(20).abs() <= 300. * CONFIG.ball_damage_fraction_max);
+        for (level, damage) in [(0, 90.), (3, 135.), (20, 150.)] {
+            assert!((ball_damage(&effects, 10., 300., level) + damage).abs() < 1e-4);
+        }
+        assert!(
+            ball_damage(&effects, 10., 300., 20).abs() <= 300. * CONFIG.ball_damage_fraction_max
+        );
     }
 }

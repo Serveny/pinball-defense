@@ -1,21 +1,12 @@
-use super::super::actions::MenuAction;
+use super::label;
+use crate::menu::MenuAction;
 use crate::prelude::*;
 use crate::utils::GameColor;
 use bevy::input_focus::InputFocus;
 use bevy::picking::hover::Hovered;
-use bevy::text::{FontSize, FontSourceTemplate};
 use bevy::ui::Pressed;
 use bevy::ui::auto_directional_navigation::AutoDirectionalNavigation;
 use bevy::ui_widgets::Button;
-
-#[derive(Component, Clone, Default)]
-pub struct MenuButton;
-
-#[derive(Component, Clone, Default)]
-pub struct MenuButtonData {
-    pub action: MenuAction,
-    pub style: ButtonStyle,
-}
 
 #[derive(Component, Clone, Copy, Default)]
 pub enum ButtonStyle {
@@ -27,9 +18,43 @@ pub enum ButtonStyle {
 impl ButtonStyle {
     fn resting_color(self) -> Color {
         match self {
-            ButtonStyle::Primary => GameColor::GOLD,
-            ButtonStyle::Secondary => GameColor::GRAY,
+            Self::Primary => GameColor::GOLD,
+            Self::Secondary => GameColor::GRAY,
         }
+    }
+}
+
+pub fn button(
+    action: MenuAction,
+    style: ButtonStyle,
+    margin: UiRect,
+    justify: JustifyContent,
+) -> impl Scene {
+    let color = style.resting_color();
+    let (padding, gap) = if justify == JustifyContent::FlexStart {
+        (UiRect::horizontal(Val::Px(20.)), Val::Px(15.))
+    } else {
+        (UiRect::default(), Val::ZERO)
+    };
+    bsn! {
+        #Button
+        Button
+        action
+        style
+        AutoDirectionalNavigation
+        Hovered::default()
+        Node {
+            width: Val::Percent(100.),
+            height: Val::Px(65.),
+            border: UiRect::bottom(Val::Px(2.)),
+            margin: {margin},
+            padding: {padding},
+            column_gap: {gap},
+            justify_content: {justify},
+            align_items: AlignItems::Center,
+        }
+        BorderColor::from(color)
+        BackgroundColor(Color::NONE)
     }
 }
 
@@ -39,68 +64,47 @@ pub fn scene(
     assets: &PinballDefenseAssets,
     margin: UiRect,
 ) -> impl Scene {
-    let label = action.label();
-    let font = FontSourceTemplate::Handle(assets.menu_font.clone().into());
-    let color = style.resting_color();
+    let title = action.label();
     bsn! {
-        #Button
-        Button
-        MenuButton
-        MenuButtonData { action: {action}, style: {style} }
-        AutoDirectionalNavigation
-        Hovered::default()
-        Node {
-            width: Val::Percent(100.),
-            height: Val::Px(65.),
-            border: UiRect::bottom(Val::Px(2.0)),
-            margin: {margin},
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-        }
-        BorderColor::from(color)
-        BackgroundColor(Color::NONE)
-        Children [
-            Text({label})
-            TextFont { font: {font}, font_size: FontSize::Px(40.0) }
-            TextColor(color)
-        ]
+        @button(action, style, margin, JustifyContent::Center)
+        Children [ @label(assets, title, 40., style.resting_color()) ]
     }
 }
 
 pub fn system(
-    mut interaction_query: Query<
-        &MenuButtonData,
-        (Changed<Pressed>, With<Button>, With<MenuButton>),
-    >,
+    buttons: Query<&MenuAction, Changed<Pressed>>,
     mut action_ev: MessageWriter<MenuAction>,
 ) {
-    for data in &mut interaction_query {
-        action_ev.write(data.action.clone());
-    }
+    action_ev.write_batch(buttons.iter().cloned());
 }
 
 pub fn focus_system(
     focus: Res<InputFocus>,
-    mut q_btn: Query<
-        (&MenuButtonData, &mut BorderColor, Entity, Option<&Hovered>),
-        (With<Button>, With<MenuButton>),
+    mut widgets: Query<
+        (
+            Entity,
+            &mut BorderColor,
+            Option<&Hovered>,
+            Option<&ButtonStyle>,
+            &Children,
+        ),
+        With<AutoDirectionalNavigation>,
     >,
-    children: Query<&Children>,
-    mut text_query: Query<&mut TextColor>,
+    mut texts: Query<&mut TextColor>,
 ) {
-    let focused = focus.get();
-    for (data, mut border_color, entity, hovered) in &mut q_btn {
-        let target = if focused == Some(entity) || hovered.is_some_and(|h| h.0) {
+    for (entity, mut border, hovered, style, children) in &mut widgets {
+        let color = if focus.get() == Some(entity) || hovered.is_some_and(|h| h.0) {
             GameColor::WHITE
         } else {
-            data.style.resting_color()
+            style.copied().unwrap_or_default().resting_color()
         };
-        *border_color = target.into();
-        if let Ok(children) = children.get(entity) {
-            for child in children {
-                if let Ok(mut text_color) = text_query.get_mut(*child) {
-                    *text_color = target.into();
-                }
+        border.set_all(color);
+        if style.is_some() {
+            for &child in children {
+                let Ok(mut text) = texts.get_mut(child) else {
+                    continue;
+                };
+                text.0 = color;
             }
         }
     }

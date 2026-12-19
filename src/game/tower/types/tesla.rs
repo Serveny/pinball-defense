@@ -1,172 +1,84 @@
-use super::TowerHead;
-use super::animations::RotateAlways;
+use super::{TowerType, animations::RotateAlways};
 use crate::game::tower::damage::DamageOverTime;
-use crate::game::tower::target::{TargetAllInReach, Targets};
+use crate::game::tower::target::{SightRadius, TargetAllInReach, Targets};
 use crate::game::tower::{ShotLight, TowerReady};
 use crate::prelude::*;
-use crate::settings::GraphicsSettings;
-use crate::utils::RelEntity;
 use bevy::color::palettes::css::BLUE;
 
-pub(in super::super) const TESLA_MODEL_LIFT: f32 = 0.031;
-const DOME_ELECTRODE_Z: f32 = 0.126;
+const MODEL_LIFT: f32 = 0.031;
+pub(in super::super) const ELECTRODE_Z: f32 = MODEL_LIFT + 0.126;
 const TUBE_GLOW: LinearRgba = LinearRgba::rgb(1.2, 0.55, 0.15);
 const TUBE_IDLE_GLOW: f32 = 0.2;
 const TUBE_FIRING_GLOW: f32 = 1.6;
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
+#[require(
+    TowerType::Tesla,
+    Name::new("Tesla Tower"),
+    SightRadius(0.15),
+    TargetAllInReach,
+    DamageOverTime(33.)
+)]
 pub struct TeslaTower;
 
 #[derive(Component)]
-pub struct TeslaTubes;
+pub(in super::super) struct TeslaTubes;
 
-pub const SIGHT_RADIUS: f32 = 0.15;
-
-pub fn bundle() -> impl Bundle {
-    (
-        Name::new("Tesla Tower"),
-        TeslaTower,
-        TargetAllInReach,
-        DamageOverTime(33.),
-    )
-}
-
-pub(in super::super) fn tube_material(
-    mats: &mut Assets<StandardMaterial>,
-    assets: &PinballDefenseGltfAssets,
-) -> Handle<StandardMaterial> {
-    let glass = mats
-        .get(&assets.tesla_glass_material)
+pub(in super::super) fn build_view(
+    tower: &mut ChildSpawnerCommands,
+    a: &PinballDefenseGltfAssets,
+    shadows: bool,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let lift = Transform::from_xyz(0., 0., MODEL_LIFT);
+    let model = |name, mesh, material| (part(name, mesh, material), lift);
+    let copper = &a.tesla_copper_material;
+    let brass = &a.tesla_brass_material;
+    let enamel = &a.tesla_enamel_material;
+    let glass = materials
+        .get(&a.tesla_glass_material)
         .cloned()
         .unwrap_or_default();
-    mats.add(glass)
-}
-
-pub(crate) fn build_view(
-    tower: &mut ChildSpawnerCommands,
-    tube_mat: Handle<StandardMaterial>,
-    assets: &PinballDefenseGltfAssets,
-    g_sett: &GraphicsSettings,
-    sight_radius: f32,
-) {
-    let rel_id = tower.target_entity();
-    let lift = Transform::from_xyz(0., 0., TESLA_MODEL_LIFT);
+    let tube_mat = materials.add(glass);
+    let tubes = model("Tesla Glass Tubes", &a.tesla_glass_tubes, &tube_mat);
+    let dome = model("Tesla Dome", &a.tesla_dome, copper);
+    tower.spawn(model("Tesla Copper Parts", &a.tesla_copper_parts, copper));
+    tower.spawn(model("Tesla Brass Parts", &a.tesla_brass_parts, brass));
+    tower.spawn(model("Tesla Gauge Face", &a.tesla_gauge_face, enamel));
+    tower.spawn((tubes, TeslaTubes));
+    tower.spawn((dome, RotateAlways));
     tower.spawn((
-        Name::new("Tesla Copper Parts"),
-        Mesh3d(assets.tesla_copper_parts.clone()),
-        MeshMaterial3d(assets.tesla_copper_material.clone()),
-        lift,
-    ));
-    tower.spawn((
-        Name::new("Tesla Brass Parts"),
-        Mesh3d(assets.tesla_brass_parts.clone()),
-        MeshMaterial3d(assets.tesla_brass_material.clone()),
-        lift,
-    ));
-    tower.spawn((
-        Name::new("Tesla Gauge Face"),
-        Mesh3d(assets.tesla_gauge_face.clone()),
-        MeshMaterial3d(assets.tesla_enamel_material.clone()),
-        lift,
-    ));
-    tower.spawn((
-        Name::new("Tesla Glass Tubes"),
-        Mesh3d(assets.tesla_glass_tubes.clone()),
-        MeshMaterial3d(tube_mat),
-        lift,
-        TeslaTubes,
-        RelEntity(rel_id),
-    ));
-    tower.spawn((
-        Name::new("Tesla Dome"),
-        Mesh3d(assets.tesla_dome.clone()),
-        MeshMaterial3d(assets.tesla_copper_material.clone()),
-        lift,
-        TowerHead,
-        RotateAlways,
-    ));
-    tower.spawn(shot_flash_light(
-        g_sett,
-        rel_id,
-        sight_radius,
-        TESLA_MODEL_LIFT + DOME_ELECTRODE_Z,
-    ));
-}
-
-#[derive(Component)]
-pub struct ShotFlashLight;
-
-fn shot_flash_light(g_sett: &GraphicsSettings, rel_id: Entity, range: f32, z: f32) -> impl Bundle {
-    (
         Name::new("Shot Flash"),
         PointLight {
             intensity: 0.,
             color: BLUE.into(),
-            shadow_maps_enabled: g_sett.is_shadows,
-            range,
+            shadow_maps_enabled: shadows,
             ..default()
         },
-        Transform::from_xyz(0., 0., z),
+        Transform::from_xyz(0., 0., ELECTRODE_Z),
         Visibility::Hidden,
-        ShotFlashLight,
-        ShotLight,
-        RelEntity(rel_id),
-    )
+        ShotLight(tower.target_entity()),
+    ));
 }
 
 pub(in super::super) fn shot_animation_system(
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    q_tesla: Query<(Entity, &Targets), (With<TeslaTower>, With<TowerReady>)>,
-    mut q_shot_flash: Query<(&mut Visibility, &mut PointLight, &RelEntity), With<ShotFlashLight>>,
-    mut q_tubes: Query<(&'static MeshMaterial3d<StandardMaterial>, &RelEntity), With<TeslaTubes>>,
+    towers: Query<&Targets, With<TowerReady>>,
+    tubes: Query<(&MeshMaterial3d<StandardMaterial>, &ChildOf), With<TeslaTubes>>,
 ) {
-    for (tower_id, targets) in q_tesla.iter() {
-        let firing = !targets.0.is_empty();
-        let Some(mut iflash) = get_flash(&mut q_shot_flash, tower_id) else {
-            debug!("No shot flash for tower {tower_id}");
-            continue;
-        };
-        if firing {
-            let sin = (time.elapsed_secs() * 32.).sin();
-            *iflash.0 = Visibility::Inherited;
-            iflash.1.intensity = (sin + 1.) * 32.;
-        } else if *iflash.0 != Visibility::Hidden {
-            *iflash.0 = Visibility::Hidden;
-        }
-        if let Some((tube_mat, _)) = get_tubes(&mut q_tubes, tower_id)
-            && let Some(mut mat) = materials.get_mut(tube_mat.id())
+    for (tube, tower) in &tubes {
+        if let Ok(targets) = towers.get(tower.parent())
+            && let Some(mut mat) = materials.get_mut(tube.id())
         {
-            let strength = if firing {
+            let strength = if targets.0.is_empty() {
+                TUBE_IDLE_GLOW
+            } else {
                 let pulse = 0.5 + 0.5 * (time.elapsed_secs() * 12.).sin();
                 TUBE_IDLE_GLOW + pulse * (TUBE_FIRING_GLOW - TUBE_IDLE_GLOW)
-            } else {
-                TUBE_IDLE_GLOW
             };
             mat.emissive = TUBE_GLOW * strength;
         }
     }
-}
-
-fn get_flash<'a>(
-    q_muzzle_flash: &'a mut Query<
-        (&mut Visibility, &mut PointLight, &RelEntity),
-        With<ShotFlashLight>,
-    >,
-    tower_id: Entity,
-) -> Option<(Mut<'a, Visibility>, Mut<'a, PointLight>, &'a RelEntity)> {
-    q_muzzle_flash
-        .iter_mut()
-        .find(|(_, _, rel_id)| rel_id.0 == tower_id)
-}
-
-fn get_tubes<'a>(
-    q_tubes: &'a mut Query<
-        (&'static MeshMaterial3d<StandardMaterial>, &RelEntity),
-        With<TeslaTubes>,
-    >,
-    tower_id: Entity,
-) -> Option<(&'a MeshMaterial3d<StandardMaterial>, &'a RelEntity)> {
-    q_tubes.iter_mut().find(|(_, rel_id)| rel_id.0 == tower_id)
 }

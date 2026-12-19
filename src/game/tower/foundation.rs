@@ -1,13 +1,10 @@
-use crate::game::audio::SoundEvent;
-use crate::game::ball::CollisionWithBallEvent;
 use crate::game::events::collision::GameLayer;
 use crate::game::events::tween_completed::AfterTween;
 use crate::game::level::{BallCollisionPoints, Level, LevelHub, LevelUpEvent};
-use crate::game::light::{FlashLight, LightOnCollision, contact_light_bundle, disable_flash_light};
-use crate::game::pinball_menu::{PinballMenuTrigger, TowerMenuExecuteEvent};
-use crate::game::progress::{self, Progress, ProgressBarCountUpEvent};
-use crate::game::ui;
-use crate::game::world::PinballWorld;
+use crate::game::light::{FlashLight, LightOnCollision, contact_light_bundle};
+use crate::game::pinball_menu::{SelectedFoundation, TowerMenuExecuteEvent};
+use crate::game::progress::{self, Progress};
+use crate::game::world::QueryWorld;
 use crate::prelude::*;
 use crate::settings::GraphicsSettings;
 use bevy::color::palettes::css::GREEN;
@@ -17,29 +14,17 @@ use bevy_tweening::{
     lens::{TransformPositionLens, TransformRotationLens},
 };
 use moonshine_save::prelude::Save;
-use std::{f32::consts::PI, time::Duration};
+use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
-#[require(Save)]
+#[require(Save, Progress)]
 pub struct TowerFoundation {
-    hit_progress: f32,
-}
-
-impl TowerFoundation {
-    pub(super) fn new(hit_progress: f32) -> Self {
-        Self { hit_progress }
-    }
+    pub(super) hit_progress: f32,
 }
 
 #[derive(Component)]
-pub(super) struct TowerFoundationLid;
-
-#[derive(Component)]
-pub(super) struct TowerFoundationTop;
-
-#[derive(Component)]
-pub(super) struct TowerFoundationBottom;
+pub(super) struct Lid(f32);
 
 pub(crate) fn spawns_on_level_up(new_level: Level) -> bool {
     new_level < 3 || new_level.is_multiple_of(2)
@@ -54,6 +39,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sinking_foundation_stays_detached() {
+        let mut app = App::new();
+        app.init_resource::<PinballDefenseGltfAssets>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<GraphicsSettings>()
+            .add_systems(Update, reattach_foundations_system);
+        let world = app.world_mut();
+        world.spawn(crate::game::world::PinballWorld);
+        let id = world.spawn(TowerFoundation { hit_progress: 0.1 }).id();
+        app.update();
+        let foundation = app.world_mut().entity_mut(id);
+        assert!(foundation.contains::<Collider>());
+        let count = foundation.get::<Children>().unwrap().len();
+        app.world_mut().entity_mut(id).remove::<(Collider, Save)>();
+        app.update();
+        let foundation = app.world().entity(id);
+        assert!(!foundation.contains::<Collider>());
+        assert_eq!(foundation.get::<Children>().unwrap().len(), count);
+    }
+
+    #[test]
     fn foundation_replayed_level_ups_do_not_spawn() {
         assert!(spawns_on_event(1, 1));
         assert!(spawns_on_event(4, 4));
@@ -65,96 +71,89 @@ mod tests {
 pub(super) fn on_spawn_system(
     mut cmds: Commands,
     mut evr: MessageReader<LevelUpEvent>,
-    mut q_mark: Query<(Entity, &mut FoundationBuildMark, &Transform)>,
-    q_pb_word: Query<Entity, With<PinballWorld>>,
+    marks: Query<(Entity, &Transform), (With<FoundationBuildMark>, Without<TweenAnim>)>,
+    q_world: QueryWorld,
     level: Res<LevelHub>,
 ) {
+    let Ok(world) = q_world.single() else {
+        return;
+    };
+    let mut available = marks.iter();
     for LevelUpEvent(new_level) in evr.read() {
-        if !spawns_on_event(*new_level, level.level()) {
-            continue;
-        }
-        if let Some((mark_id, mut mark, trans)) = q_mark.iter_mut().find(|mark| mark.1.is_available)
+        if spawns_on_event(*new_level, level.level())
+            && let Some((id, transform)) = available.next()
         {
-            let pos = trans.translation;
-
-            // Despawn mark
-            mark.is_available = false;
-            set_despawn_animation(&mut cmds, mark_id, pos, 1.);
-
-            // Spawn foundation
-            if let Ok(world_id) = q_pb_word.single() {
-                let foundation_id = cmds
-                    .spawn((
-                        ChildOf(world_id),
-                        Transform::from_translation(pos),
-                        TowerFoundation::new(level.foundation_hit_progress()),
-                        Progress(0.),
-                        TweenAnim::new(spawn_animation(pos)),
-                    ))
-                    .id();
-                ui::progress_bar::spawn_transient(
-                    &mut cmds,
-                    foundation_id,
-                    0.,
-                    progress::UPGRADE_PROGRESS_COLOR,
-                );
-            }
+            let pos = transform.translation;
+            set_despawn_animation(&mut cmds, id, pos, 1.);
+            cmds.spawn((
+                ChildOf(world),
+                Transform::from_translation(pos),
+                TowerFoundation {
+                    hit_progress: level.foundation_hit_progress(),
+                },
+                TweenAnim::new(slide(pos - Vec3::Z * 0.02, pos)),
+            ));
         }
     }
 }
 
-fn foundation_view_bundle(assets: &PinballDefenseGltfAssets) -> impl Bundle {
+fn foundation_view_bundle(a: &PinballDefenseGltfAssets) -> impl Bundle {
     (
-        Name::new("Tower Foundation"),
-        Mesh3d(assets.foundation_ring.clone()),
-        MeshMaterial3d(assets.foundation_ring_material.clone()),
+        part(
+            "Tower Foundation",
+            &a.foundation_ring,
+            &a.foundation_ring_material,
+        ),
         Sensor,
         Collider::circle(0.07),
         DebugRender::collider(GREEN.into()),
         CollisionLayers::new(GameLayer::Tower, GameLayer::Ball),
         BallCollisionPoints(10),
         LightOnCollision,
-        PinballMenuTrigger::Tower,
     )
-}
-
-fn spawn_foundation_children(
-    p: &mut ChildSpawnerCommands,
-    assets: &PinballDefenseGltfAssets,
-    mats: &mut Assets<StandardMaterial>,
-    g_sett: &GraphicsSettings,
-) {
-    let color = Color::srgb_u8(134, 166, 86);
-    let rel_id = p.target_entity();
-    p.spawn(contact_light_bundle(g_sett, color));
-    p.spawn(lid_top(assets));
-    p.spawn(lid_bottom(assets)).with_children(|p| {
-        let bar_trans = Transform::from_translation(Vec3::new(-0.06, 0., 0.));
-        progress::spawn(
-            p,
-            assets,
-            mats,
-            rel_id,
-            bar_trans,
-            progress::UPGRADE_PROGRESS_COLOR,
-            0.,
-        );
-    });
 }
 
 pub(super) fn reattach_foundations_system(
     mut cmds: Commands,
     assets: Res<PinballDefenseGltfAssets>,
     mut mats: ResMut<Assets<StandardMaterial>>,
-    g_sett: Res<GraphicsSettings>,
-    q_world: Query<Entity, With<PinballWorld>>,
-    q_foundations: Query<Entity, (With<TowerFoundation>, Without<Collider>)>,
+    graphics: Res<GraphicsSettings>,
+    q_world: QueryWorld,
+    foundations: Query<(Entity, &Progress), (With<TowerFoundation>, With<Save>, Without<Collider>)>,
 ) {
     let Ok(world) = q_world.single() else { return };
-    for foundation_id in q_foundations.iter() {
-        cmds.entity(foundation_id)
-            .insert((ChildOf(world), foundation_view_bundle(&assets)))
-            .with_children(|p| spawn_foundation_children(p, &assets, &mut mats, &g_sett));
+    let lid = |name, mesh, sign| {
+        (
+            part(name, mesh, &assets.foundation_lid_material),
+            Transform::from_xyz(-0.06 * sign, 0., 0.),
+            Lid(sign),
+        )
+    };
+    for (id, progress) in &foundations {
+        let top = lid("Tower Foundation Top", &assets.foundation_lid_top, 1.);
+        let bottom = lid(
+            "Tower Foundation Bottom",
+            &assets.foundation_lid_bottom,
+            -1.,
+        );
+        let light = contact_light_bundle(&graphics, Color::srgb_u8(134, 166, 86));
+        cmds.entity(id).insert((
+            ChildOf(world),
+            foundation_view_bundle(&assets),
+            children![light, top],
+        ));
+        cmds.spawn((ChildOf(id), bottom)).with_children(|p| {
+            let position = Transform::from_xyz(-0.06, 0., 0.);
+            progress::spawn(
+                p,
+                &assets,
+                &mut mats,
+                id,
+                position,
+                progress::UPGRADE_PROGRESS_COLOR,
+                progress.0,
+            );
+        });
     }
 }
 
@@ -162,12 +161,9 @@ pub(super) fn cleanup_build_marks_system(
     mut cmds: Commands,
     q_foundations: Query<&Transform, With<TowerFoundation>>,
     q_towers: Query<&super::Tower>,
-    q_marks: Query<(Entity, &Transform, Option<&TweenAnim>), With<FoundationBuildMark>>,
+    q_marks: Query<(Entity, &Transform), (With<FoundationBuildMark>, Without<TweenAnim>)>,
 ) {
-    for (mark_id, mark_trans, anim) in q_marks.iter() {
-        if anim.is_some() {
-            continue;
-        }
+    for (mark_id, mark_trans) in &q_marks {
         let pos = mark_trans.translation;
         if q_foundations
             .iter()
@@ -181,146 +177,60 @@ pub(super) fn cleanup_build_marks_system(
     }
 }
 
-fn spawn_animation(pos: Vec3) -> Tween {
+fn slide(start: Vec3, end: Vec3) -> Tween {
     Tween::new(
         EaseFunction::QuadraticIn,
-        std::time::Duration::from_secs(2),
-        TransformPositionLens {
-            start: Vec3::new(pos.x, pos.y, pos.z - 0.02),
-            end: pos,
-        },
+        Duration::from_secs(2),
+        TransformPositionLens { start, end },
     )
 }
 
-fn lid_top(assets: &PinballDefenseGltfAssets) -> impl Bundle {
-    (
-        Name::new("Tower Foundation Top"),
-        Mesh3d(assets.foundation_lid_top.clone()),
-        MeshMaterial3d(assets.foundation_lid_material.clone()),
-        Transform::from_translation(Vec3::new(-0.06, 0., 0.)),
-        TowerFoundationTop,
-        TowerFoundationLid,
-    )
-}
-
-fn lid_bottom(assets: &PinballDefenseGltfAssets) -> impl Bundle {
-    (
-        Name::new("Tower Foundation Bottom"),
-        Mesh3d(assets.foundation_lid_bottom.clone()),
-        MeshMaterial3d(assets.foundation_lid_material.clone()),
-        Transform::from_translation(Vec3::new(0.06, 0., 0.)),
-        TowerFoundationBottom,
-        TowerFoundationLid,
-    )
-}
-
-fn set_lid_open_animation(
-    cmds: &mut Commands,
-    lid_id: Entity,
-    lid_parent_id: Entity,
-    foundation_id: Entity,
-    signum: f32,
-) {
-    if lid_parent_id == foundation_id {
-        let tween = Tween::new(
-            EaseFunction::QuadraticIn,
-            std::time::Duration::from_secs(2),
-            TransformRotationLens {
-                start: Quat::from_rotation_y(0.),
-                end: Quat::from_rotation_y(-signum * PI / 2.),
-            },
-        );
-        cmds.entity(lid_id).insert(TweenAnim::new(tween));
-    }
-}
-
-fn set_despawn_animation(cmds: &mut Commands, foundation_id: Entity, pos: Vec3, time_secs: f32) {
-    let delay = Delay::new(Duration::from_secs_f32(time_secs));
-    let tween = Tween::new(
-        EaseFunction::QuadraticIn,
-        std::time::Duration::from_secs(2),
-        TransformPositionLens {
-            start: pos,
-            end: Vec3::new(pos.x, pos.y, pos.z - 0.1),
-        },
-    )
-    .with_cycle_completed_event(true);
-
-    let sequence = delay.then(tween);
-    cmds.entity(foundation_id)
+fn set_despawn_animation(cmds: &mut Commands, id: Entity, pos: Vec3, delay: f32) {
+    let sink = slide(pos, pos - Vec3::Z * 0.1).with_cycle_completed_event(true);
+    let sequence = Delay::new(Duration::from_secs_f32(delay)).then(sink);
+    cmds.entity(id)
         .insert((TweenAnim::new(sequence), AfterTween::DeleteEntity));
 }
 
 pub(super) fn on_despawn_system(
     mut cmds: Commands,
     mut evr: MessageReader<TowerMenuExecuteEvent>,
-    mut q_light: Query<(Entity, &ChildOf, &mut Visibility), With<FlashLight>>,
-    q_foundation: Query<&Transform, With<TowerFoundation>>,
-    q_lids_bottom: Query<(Entity, &ChildOf), With<TowerFoundationBottom>>,
-    q_lids_top: Query<(Entity, &ChildOf), With<TowerFoundationTop>>,
+    lights: Query<(), With<FlashLight>>,
+    foundations: Query<(&Transform, &Children), With<TowerFoundation>>,
+    lids: Query<&Lid>,
 ) {
     for ev in evr.read() {
-        let foundation_id = ev.foundation_id;
-        let Ok(&transform) = q_foundation.get(foundation_id) else {
+        let id = ev.foundation_id;
+        let Ok((transform, children)) = foundations.get(id) else {
             continue;
         };
-        let pos = transform.translation;
-
-        // Open lids
-        q_lids_bottom.iter().for_each(|(lid_id, lid_child_of)| {
-            set_lid_open_animation(&mut cmds, lid_id, lid_child_of.parent(), foundation_id, -1.);
-        });
-        q_lids_top.iter().for_each(|(lid_id, lid_child_of)| {
-            set_lid_open_animation(&mut cmds, lid_id, lid_child_of.parent(), foundation_id, 1.);
-        });
-
-        // Despawn foundation
-        log!("🥲 Despawn foundation {:?}", foundation_id);
-        cmds.entity(foundation_id)
-            .remove::<Collider>()
-            .remove::<Save>();
-        set_despawn_animation(&mut cmds, foundation_id, pos, 3.);
-
-        // Disable selected tower light
-        disable_flash_light(&mut cmds, &mut q_light, foundation_id);
-    }
-}
-
-pub(super) fn on_progress_system(
-    mut prog_bar_ev: MessageWriter<ProgressBarCountUpEvent>,
-    mut evr: MessageReader<CollisionWithBallEvent>,
-    mut sound_ev: MessageWriter<SoundEvent>,
-    q_tower_foundation: Query<&TowerFoundation, With<TowerFoundation>>,
-    effects: Res<crate::game::extra::ActiveEffects>,
-    ig_time: Res<crate::game::IngameTime>,
-) {
-    for CollisionWithBallEvent(_, id) in evr.read() {
-        // if *flag == CollisionEventFlags::SENSOR {
-        if let Ok(foundation) = q_tower_foundation.get(*id) {
-            prog_bar_ev.write(ProgressBarCountUpEvent::new(
-                *id,
-                effects.progress_amount(**ig_time, foundation.hit_progress),
-            ));
-            sound_ev.write(SoundEvent::BallHitsFoundation);
+        for &child in children {
+            if let Ok(side) = lids.get(child) {
+                let lens = TransformRotationLens {
+                    start: Quat::IDENTITY,
+                    end: Quat::from_rotation_y(-side.0 * FRAC_PI_2),
+                };
+                let open = Tween::new(EaseFunction::QuadraticIn, Duration::from_secs(2), lens);
+                cmds.entity(child).insert(TweenAnim::new(open));
+            } else if lights.contains(child) {
+                cmds.entity(child)
+                    .remove::<FlashLight>()
+                    .insert(Visibility::Hidden);
+            }
         }
+        cmds.entity(id)
+            .remove::<(Collider, Save, SelectedFoundation)>();
+        set_despawn_animation(&mut cmds, id, transform.translation, 3.);
     }
 }
 
 #[derive(Component)]
-pub struct FoundationBuildMark {
-    is_available: bool,
-}
-
-impl FoundationBuildMark {
-    pub fn new() -> Self {
-        Self { is_available: true }
-    }
-}
+pub(super) struct FoundationBuildMark;
 
 pub fn build_mark(assets: &PinballDefenseGltfAssets, pos: Vec3, i: usize) -> impl Bundle {
     (
         Name::new(format!("Build Mark {i}")),
-        FoundationBuildMark::new(),
+        FoundationBuildMark,
         Mesh3d(assets.build_mark.clone()),
         MeshMaterial3d(assets.build_mark_material.clone()),
         Transform::from_translation(pos),

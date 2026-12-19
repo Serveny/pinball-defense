@@ -1,11 +1,10 @@
 use super::{Progress, neon_material};
+use crate::game::health::Health;
 use crate::prelude::*;
 use crate::utils::RelEntity;
 
-#[derive(Component, Default)]
-pub struct ProgressBar {
-    is_active_animation: bool,
-}
+#[derive(Component)]
+pub(super) struct ProgressBar;
 
 pub fn spawn(
     spawner: &mut ChildSpawnerCommands,
@@ -16,96 +15,56 @@ pub fn spawn(
     color: Color,
     init_val: f32,
 ) {
-    spawner
-        .spawn(frame_bundle(assets, mats, transform))
-        .with_children(|spawner| {
-            spawner.spawn(bar_bundle(assets, mats, init_val, rel_id, color));
-            spawner.spawn(background_bundle(assets, mats));
-        });
-}
-
-fn frame_bundle(
-    assets: &PinballDefenseGltfAssets,
-    mats: &mut Assets<StandardMaterial>,
-    transform: Transform,
-) -> impl Bundle {
-    (
-        Name::new("Progress Bar Frame"),
-        Mesh3d(assets.progress_bar_frame.clone()),
-        MeshMaterial3d(mats.add(StandardMaterial {
-            base_color: Color::BLACK,
-            perceptual_roughness: 0.4,
-            metallic: 0.6,
-            reflectance: 0.5,
-            ..default()
-        })),
+    let frame = mats.add(StandardMaterial {
+        base_color: Color::BLACK,
+        perceptual_roughness: 0.4,
+        metallic: 0.6,
+        reflectance: 0.5,
+        ..default()
+    });
+    let background = mats.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.2,
+        reflectance: 0.1,
+        ..default()
+    });
+    let fill = mats.add(neon_material(color));
+    spawner.spawn((
+        part("Progress Frame", &assets.progress_bar_frame, &frame),
         transform,
-    )
+        children![
+            (
+                part("Progress Bar", &assets.progress_bar, &fill),
+                Transform::from_xyz(0.003, -0.034, 0.003).with_scale(Vec3::new(1., init_val, 1.)),
+                ProgressBar,
+                RelEntity(rel_id),
+            ),
+            (
+                part("Progress Background", &assets.progress_bar, &background),
+                Transform::from_xyz(0.003, -0.034, 0.002),
+            ),
+        ],
+    ));
 }
 
-fn bar_bundle(
-    assets: &PinballDefenseGltfAssets,
-    mats: &mut Assets<StandardMaterial>,
-    init_val: f32,
-    rel_id: Entity,
-    color: Color,
-) -> impl Bundle {
-    (
-        Name::new("Progress Bar"),
-        Mesh3d(assets.progress_bar.clone()),
-        MeshMaterial3d(mats.add(neon_material(color))),
-        Transform {
-            translation: Vec3::new(0.003, -0.034, 0.003),
-            scale: Vec3::new(1., init_val, 1.),
-            ..default()
-        },
-        ProgressBar::default(),
-        Progress(init_val),
-        RelEntity(rel_id),
-    )
-}
-
-fn background_bundle(
-    assets: &PinballDefenseGltfAssets,
-    mats: &mut Assets<StandardMaterial>,
-) -> impl Bundle {
-    (
-        Name::new("Progress Bar Background"),
-        Mesh3d(assets.progress_bar.clone()),
-        MeshMaterial3d(mats.add(StandardMaterial {
-            base_color: Color::WHITE,
-            perceptual_roughness: 0.2,
-            reflectance: 0.1,
-            ..default()
-        })),
-        Transform::from_xyz(0.003, -0.034, 0.002),
-    )
-}
-
-pub(super) fn activate_animation_system(mut q_progess: Query<&mut ProgressBar, Changed<Progress>>) {
-    for mut bar in q_progess.iter_mut() {
-        bar.is_active_animation = true;
-    }
-}
-
-const TOLERANCE: f32 = 0.01;
 pub(super) fn scale_system(
-    mut q_progress: Query<(&mut Transform, &Progress, &mut ProgressBar)>,
+    bars: Query<(&mut Transform, &RelEntity), With<ProgressBar>>,
+    progress: Query<&Progress>,
+    health: Query<&Health>,
     time: Res<Time>,
 ) {
-    for (mut trans, progress, mut bar) in q_progress
-        .iter_mut()
-        .filter(|(_, _, bar)| bar.is_active_animation)
-    {
-        let p = progress.0;
-        let mut y = trans.scale.y;
-        y += time.delta_secs() * 0.5 * (p - y).signum();
-
-        if (y - p).abs() < TOLERANCE {
-            y = p;
-            bar.is_active_animation = false;
+    let step = time.delta_secs() * 0.5;
+    for (mut transform, owner) in bars {
+        let target = if let Ok(value) = progress.get(owner.0) {
+            value.0
+        } else if let Ok(health) = health.get(owner.0) {
+            health.fraction()
+        } else {
+            continue;
+        };
+        let delta = target - transform.scale.y;
+        if delta != 0. {
+            transform.scale.y += delta.clamp(-step, step);
         }
-
-        trans.scale.y = y;
     }
 }

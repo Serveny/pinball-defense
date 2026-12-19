@@ -1,37 +1,21 @@
-use super::{EventState, GameState, ball::PinBall};
-use crate::AppState;
-use crate::prelude::*;
-use crate::utils::Music;
-use crate::{settings::SoundSettings, utils::Sound};
+use super::{GameState, ball::PinBall, events_active};
+use crate::{AppState, prelude::*, settings::SoundSettings};
 use bevy::audio::Volume;
+use rand::seq::IndexedRandom;
 
-pub struct AudioPlugin;
-
-impl Plugin for AudioPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_message::<SoundEvent>()
-            .add_systems(
-                OnEnter(GameState::Init),
-                (
-                    stop_all_audio,
-                    play_music.after(stop_all_audio),
-                    play_ball_rolling_sound.after(stop_all_audio),
-                ),
-            )
-            .add_systems(OnEnter(AppState::MainMenu), play_music)
-            .add_systems(OnEnter(GameState::Pause), pause_sounds)
-            .add_systems(OnEnter(GameState::GameOver), pause_sounds)
-            .add_systems(OnEnter(GameState::Ingame), resume_sounds)
-            .add_systems(
-                Update,
-                (clean_up_sound_system, ball_rolling_sound_system)
-                    .run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (on_play_sound_fx_system).run_if(in_state(EventState::Active)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.add_message::<SoundEvent>()
+        .add_systems(OnEnter(GameState::Init), (start_round, play_music).chain())
+        .add_systems(OnEnter(AppState::MainMenu), play_music)
+        .add_systems(OnEnter(GameState::Pause), pause_sounds)
+        .add_systems(OnEnter(GameState::GameOver), pause_sounds)
+        .add_systems(OnEnter(GameState::Ingame), resume_sounds)
+        .add_systems(Update, rolling_volume.run_if(in_state(GameState::Ingame)))
+        .add_systems(Update, play_effects.run_if(events_active))
+        .add_systems(
+            Update,
+            adjust_volume.run_if(resource_changed::<SoundSettings>),
+        );
 }
 
 #[derive(Message)]
@@ -57,148 +41,121 @@ pub enum SoundEvent {
     ExtraFieldFire,
 }
 
-impl SoundEvent {
-    fn sound_bundle<'a>(&self, assets: &'a PinballDefenseAudioAssets) -> (SoundHandle<'a>, f32) {
-        use SoundEvent::{
-            BallHitsEnd, BallHitsEnemy, BallHitsFoundation, BallHitsWall, BallSpawn,
-            BallStarterCharge, BallStarterFire, CounterTick, EnemyReachEnd, ExtraFieldFire,
-            ExtraFieldHit, FlipperPress, FlipperRelease, PbMenuActive, PbMenuFadeIn, PbMenuFadeOut,
-            TowerBuild, TowerHit, TowerUpgradeRange,
-        };
-        let handle = match *self {
-            BallSpawn => SoundHandle::Single(&assets.ball_release),
-            FlipperPress => SoundHandle::Various(&assets.flipper_press),
-            FlipperRelease => SoundHandle::Various(&assets.flipper_release),
-            TowerHit => SoundHandle::Various(&assets.tower_hit),
-            BallHitsEnd => SoundHandle::Single(&assets.ball_hits_end),
-            BallHitsEnemy => SoundHandle::Single(&assets.ball_hits_enemy),
-            BallHitsFoundation | ExtraFieldHit => {
-                SoundHandle::Various(&assets.ball_hits_foundation)
-            }
-            BallHitsWall => SoundHandle::Various(&assets.ball_hits_wall),
-            EnemyReachEnd => SoundHandle::Single(&assets.enemy_reach_end),
-            TowerBuild => SoundHandle::Single(&assets.tower_build),
-            TowerUpgradeRange => SoundHandle::Single(&assets.tower_upgrade_range),
-            CounterTick => SoundHandle::Various(&assets.analog_counter_tick),
-            BallStarterCharge => SoundHandle::Single(&assets.ball_starter_charge),
-            BallStarterFire => SoundHandle::Single(&assets.ball_starter_fire),
-            PbMenuFadeIn => SoundHandle::Single(&assets.pb_menu_fade_in),
-            PbMenuFadeOut => SoundHandle::Single(&assets.pb_menu_fade_out),
-            PbMenuActive | ExtraFieldFire => SoundHandle::Single(&assets.pb_menu_active),
-        };
-        let speed = match handle {
-            SoundHandle::Single(_) => 1.,
-            SoundHandle::Various(_) => rand::random_range(0.9..1.1),
-        };
-        (handle, speed)
-    }
-}
+#[derive(Component)]
+struct Music;
 
-fn pause_sounds(q_sound: Query<&AudioSink, With<Sound>>) {
-    for sound in &q_sound {
-        sound.pause();
-    }
-}
+#[derive(Component)]
+struct BallRollingSound;
 
-fn resume_sounds(q_sound: Query<&AudioSink, With<Sound>>) {
-    for sound in &q_sound {
-        sound.play();
-    }
-}
-
-fn on_play_sound_fx_system(
+fn play_effects(
     mut cmds: Commands,
-    mut evr: MessageReader<SoundEvent>,
+    mut events: MessageReader<SoundEvent>,
     assets: Res<PinballDefenseAudioAssets>,
-    sound_sett: Res<SoundSettings>,
+    settings: Res<SoundSettings>,
 ) {
-    if sound_sett.fx_volume > 0. {
-        for ev in evr.read() {
-            let s = ev.sound_bundle(&assets);
-            if let Some(bundle) = sound(s.0, sound_sett.fx_volume, s.1) {
-                cmds.spawn(bundle);
-            }
+    use SoundEvent::*;
+    for event in events.read() {
+        if settings.fx_volume <= 0. {
+            continue;
+        }
+        let mut speed = 1.;
+        let mut variation = |clips: &[Handle<AudioSource>]| {
+            speed = rand::random_range(0.9..1.1);
+            clips.choose(&mut rand::rng()).cloned()
+        };
+        let clip = match event {
+            BallSpawn => Some(assets.ball_release.clone()),
+            FlipperPress => variation(&assets.flipper_press),
+            FlipperRelease => variation(&assets.flipper_release),
+            TowerHit => variation(&assets.tower_hit),
+            BallHitsEnd => Some(assets.ball_hits_end.clone()),
+            BallHitsEnemy => Some(assets.ball_hits_enemy.clone()),
+            BallHitsFoundation | ExtraFieldHit => variation(&assets.ball_hits_foundation),
+            BallHitsWall => variation(&assets.ball_hits_wall),
+            EnemyReachEnd => Some(assets.enemy_reach_end.clone()),
+            TowerBuild => Some(assets.tower_build.clone()),
+            TowerUpgradeRange => Some(assets.tower_upgrade_range.clone()),
+            CounterTick => variation(&assets.analog_counter_tick),
+            BallStarterCharge => Some(assets.ball_starter_charge.clone()),
+            BallStarterFire => Some(assets.ball_starter_fire.clone()),
+            PbMenuFadeIn => Some(assets.pb_menu_fade_in.clone()),
+            PbMenuFadeOut => Some(assets.pb_menu_fade_out.clone()),
+            PbMenuActive | ExtraFieldFire => Some(assets.pb_menu_active.clone()),
+        };
+        if let Some(clip) = clip {
+            cmds.spawn((
+                AudioPlayer(clip),
+                PlaybackSettings::DESPAWN
+                    .with_volume(Volume::Linear(settings.fx_volume))
+                    .with_speed(speed),
+                DespawnOnExit(AppState::Game),
+            ));
         }
     }
 }
 
-enum SoundHandle<'a> {
-    Single(&'a Handle<AudioSource>),
-    Various(&'a Handles<AudioSource>),
+fn pause_sounds(sounds: Query<&AudioSink, Without<Music>>) {
+    for sound in &sounds {
+        sound.pause();
+    }
 }
 
-fn stop_all_audio(mut cmds: Commands, q_audio: Query<(Entity, &AudioSink)>) {
-    for (entity, sink) in q_audio.iter() {
-        sink.stop();
-        cmds.entity(entity).despawn();
+fn resume_sounds(sounds: Query<&AudioSink, Without<Music>>) {
+    for sound in &sounds {
+        sound.play();
+    }
+}
+
+fn adjust_volume(
+    settings: Res<SoundSettings>,
+    sounds: Query<(&mut AudioSink, Has<Music>), Without<BallRollingSound>>,
+) {
+    for (mut sink, music) in sounds {
+        sink.set_volume(Volume::Linear(if music {
+            settings.music_volume
+        } else {
+            settings.fx_volume
+        }));
     }
 }
 
 fn play_music(
     mut cmds: Commands,
     assets: Res<PinballDefenseAudioAssets>,
-    sound_sett: Res<SoundSettings>,
-    q_music: Query<(), With<Music>>,
+    settings: Res<SoundSettings>,
+    music: Query<(), With<Music>>,
 ) {
-    if !q_music.is_empty() {
-        return;
-    }
-    cmds.spawn((
-        AudioPlayer(assets.background_music.clone()),
-        PlaybackSettings::LOOP.with_volume(Volume::Linear(sound_sett.music_volume)),
-        Music,
-    ));
-}
-
-fn sound(handle: SoundHandle, vol: f32, speed: f32) -> Option<impl Bundle> {
-    let audio = match handle {
-        SoundHandle::Single(handle) => handle.clone(),
-        SoundHandle::Various(handles) => handles.choose()?.clone(),
-    };
-    Some((
-        Name::new("Sound"),
-        Sound,
-        AudioPlayer(audio),
-        PlaybackSettings::ONCE
-            .with_volume(Volume::Linear(vol))
-            .with_speed(speed),
-    ))
-}
-
-fn clean_up_sound_system(mut cmds: Commands, q_sound: Query<(Entity, &AudioSink), With<Sound>>) {
-    for (id, sound) in q_sound.iter() {
-        if sound.empty() {
-            cmds.entity(id).despawn();
-        }
+    if music.is_empty() {
+        cmds.spawn((
+            AudioPlayer(assets.background_music.clone()),
+            PlaybackSettings::LOOP.with_volume(Volume::Linear(settings.music_volume)),
+            Music,
+        ));
     }
 }
 
-#[derive(Component)]
-struct BallRollingSound;
-
-fn play_ball_rolling_sound(mut cmds: Commands, assets: Res<PinballDefenseAudioAssets>) {
+fn start_round(
+    mut cmds: Commands,
+    assets: Res<PinballDefenseAudioAssets>,
+    players: Query<Entity, With<AudioPlayer>>,
+) {
+    for entity in &players {
+        cmds.entity(entity).despawn();
+    }
     cmds.spawn((
-        Name::new("Ball Rolling Sound"),
         AudioPlayer(assets.ball_rolling.clone()),
         PlaybackSettings::LOOP.with_volume(Volume::Linear(0.)),
         BallRollingSound,
-        Sound,
+        DespawnOnExit(AppState::Game),
     ));
 }
 
-fn ball_rolling_sound_system(
-    mut q_rolling_sound: Query<&mut AudioSink, With<BallRollingSound>>,
-    q_ball: Query<&LinearVelocity, With<PinBall>>,
-    sound_sett: Res<SoundSettings>,
+fn rolling_volume(
+    mut sound: Single<&mut AudioSink, With<BallRollingSound>>,
+    balls: Query<&LinearVelocity, With<PinBall>>,
+    settings: Res<SoundSettings>,
 ) {
-    if let Ok(mut sound) = q_rolling_sound.single_mut() {
-        if let Some(vel) = q_ball.iter().next() {
-            let linvel = vel.length().abs() / 12.;
-            sound.set_volume(Volume::Linear(linvel * sound_sett.fx_volume));
-            let speed = 0.9 + linvel / 2.;
-            sound.set_speed(speed);
-        } else {
-            sound.set_volume(Volume::Linear(0.));
-        }
-    }
+    let speed = balls.iter().next().map_or(0., |v| v.length() / 12.);
+    sound.set_volume(Volume::Linear(speed * settings.fx_volume));
+    sound.set_speed(0.9 + speed / 2.);
 }

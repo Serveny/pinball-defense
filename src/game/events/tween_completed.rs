@@ -1,4 +1,3 @@
-//use crate::game::pinball_menu::PinballMenuEvent;
 use crate::game::pinball_menu::PinballMenuEvent;
 use crate::game::tower::TowerReady;
 use crate::prelude::*;
@@ -8,7 +7,6 @@ use bevy_tweening::AnimCompletedEvent;
 pub enum AfterTween {
     DeleteEntity,
     ActivatePinballMenu,
-    DespawnPinballMenu,
     ActivateTower,
 }
 
@@ -19,39 +17,21 @@ pub(super) fn on_tween_completed_system(
     q_after_tween: Query<&AfterTween>,
 ) {
     for ev in evr.read() {
-        if let bevy_tweening::AnimTargetKind::Component { entity } = ev.target
-            && let Ok(after_tween) = q_after_tween.get(entity)
-        {
-            match after_tween {
-                AfterTween::DeleteEntity => {
-                    if let Ok(mut ec) = cmds.get_entity(ev.anim_entity) {
-                        ec.try_despawn();
-                    }
-                    // The tween target carries the `AfterTween` marker. When the
-                    // anim entity *is* the tween target it has just been despawned
-                    // above, so only clean up the marker when they differ.
-                    if ev.anim_entity != entity
-                        && let Ok(mut ec) = cmds.get_entity(entity)
-                    {
-                        ec.remove::<AfterTween>();
-                    }
-                    continue;
-                }
-                AfterTween::ActivatePinballMenu => {
-                    pm_status_ev.write(PinballMenuEvent::SetReady);
-                }
-                AfterTween::DespawnPinballMenu => {
-                    pm_status_ev.write(PinballMenuEvent::Disable);
-                }
-                AfterTween::ActivateTower => {
-                    if let Ok(mut ec) = cmds.get_entity(entity) {
-                        ec.insert(TowerReady);
-                    }
-                }
+        let bevy_tweening::AnimTargetKind::Component { entity } = ev.target else {
+            continue;
+        };
+        let Ok(action) = q_after_tween.get(entity) else {
+            continue;
+        };
+        match action {
+            AfterTween::DeleteEntity => cmds.entity(ev.anim_entity).try_despawn(),
+            AfterTween::ActivatePinballMenu => {
+                pm_status_ev.write(PinballMenuEvent::SetReady);
             }
-            if let Ok(mut ec) = cmds.get_entity(entity) {
-                ec.remove::<AfterTween>();
+            AfterTween::ActivateTower => {
+                cmds.entity(entity).try_insert(TowerReady);
             }
         }
+        cmds.entity(entity).try_remove::<AfterTween>();
     }
 }

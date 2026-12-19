@@ -1,15 +1,21 @@
-use super::animations::RotateToTarget;
-use super::target::{ConeAim, ConeFov, TargetPos, Targets};
+use super::target::{AimFirstEnemy, ConeAim, ConeFov, SightRadius};
+use super::{TowerType, animations::RotateToTarget, shot_spot};
 use crate::game::cfg::CONFIG;
 use crate::game::tower::speed::SlowDownFactor;
-use crate::game::tower::{ShotLight, TowerHead, TowerReady};
 use crate::prelude::*;
-use crate::settings::GraphicsSettings;
 use crate::utils::RelEntity;
 use bevy::color::palettes::css::ORANGE_RED;
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
+#[require(
+    TowerType::Microwave,
+    Name::new("Microwave Tower"),
+    SightRadius(0.3),
+    AimFirstEnemy,
+    SlowDownFactor(CONFIG.microwave_slowdown_base),
+    ConeFov(CONFIG.cone_fov_base_deg.to_radians()),
+)]
 pub struct MicrowaveTower;
 
 pub(in super::super) const MW_DISH_PIVOT: Vec3 = Vec3::new(0., 0.07573, 0.08419);
@@ -17,223 +23,66 @@ pub(in super::super) const MW_EMITTER_LOCAL: Vec3 = Vec3::new(0., 0.10362, 0.092
 const MW_DISH_AXIS: Vec3 = Vec3::new(0., 0.9563, 0.2924);
 const MW_DISH_MIN_ELEVATION: f32 = -50_f32.to_radians();
 const MW_DISH_MAX_ELEVATION: f32 = 40_f32.to_radians();
-const MW_CONE_FOV: f32 = 45_f32.to_radians();
 
-pub const SIGHT_RADIUS: f32 = 0.3;
-
-pub fn bundle() -> impl Bundle {
-    (
-        Name::new("Microwave Tower"),
-        MicrowaveTower,
-        SlowDownFactor(CONFIG.microwave_slowdown_base),
-        ConeFov(MW_CONE_FOV),
-    )
-}
-
-pub(crate) fn build_view(
+pub(in super::super) fn build_view(
     tower: &mut ChildSpawnerCommands,
-    assets: &PinballDefenseGltfAssets,
-    g_sett: &GraphicsSettings,
-    sight_radius: f32,
+    a: &PinballDefenseGltfAssets,
+    shadows: bool,
 ) {
-    let rel_id = tower.target_entity();
-    tower.spawn(boiler(assets, rel_id)).with_children(|boiler| {
-        boiler.spawn(trim(assets, rel_id));
-        boiler.spawn(pipes(assets, rel_id));
-        boiler.spawn(gauges(assets, rel_id));
-        boiler.spawn(mount(assets, rel_id));
-        boiler.spawn(mount_brass(assets, rel_id));
-        boiler.spawn(mount_copper(assets, rel_id));
-        boiler
-            .spawn((
-                Name::new("Dish Pivot"),
-                Transform::from_translation(MW_DISH_PIVOT),
-                Visibility::default(),
-                MicrowaveDishPivot,
-                ConeAim(MW_DISH_AXIS),
-                RelEntity(rel_id),
-            ))
-            .with_children(|pivot| {
-                pivot.spawn(dish(assets, rel_id));
-                pivot.spawn(dish_rim(assets, rel_id));
-                pivot.spawn(slow_down_flash_light(g_sett, rel_id, sight_radius));
-            });
-    });
-}
-
-fn boiler(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Boiler"),
-        TowerHead,
-        Mesh3d(assets.mw_boiler.clone()),
-        MeshMaterial3d(assets.microwave_dark_iron_material.clone()),
+    let id = tower.target_entity();
+    let iron = &a.microwave_dark_iron_material;
+    let brass = &a.microwave_brass_material;
+    let copper = &a.microwave_copper_material;
+    let boiler = part("Boiler", &a.mw_boiler, iron);
+    let offset = Transform::from_translation(-MW_DISH_PIVOT);
+    let emitter = MW_EMITTER_LOCAL - MW_DISH_PIVOT;
+    let flash = shot_spot(id, shadows, ORANGE_RED.into(), emitter, MW_DISH_AXIS);
+    let pivot = (
+        Name::new("Dish Pivot"),
+        spatial_from_pos(MW_DISH_PIVOT),
+        ConeAim(MW_DISH_AXIS),
+        RelEntity(id),
+        children![
+            (part("Dish", &a.mw_dish_assembly, brass), offset),
+            (part("Dish Rim", &a.mw_dish_rim, iron), offset),
+            (Name::new("Slow Down Flash"), flash),
+        ],
+    );
+    tower.spawn((
+        boiler,
         Transform::from_xyz(0., 0., 0.04),
         RotateToTarget,
-        RelEntity(rel_id),
-    )
-}
-
-fn trim(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Trim"),
-        Mesh3d(assets.mw_boiler_trim.clone()),
-        MeshMaterial3d(assets.microwave_brass_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn pipes(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Pipes"),
-        Mesh3d(assets.mw_pipes.clone()),
-        MeshMaterial3d(assets.microwave_copper_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn gauges(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Gauges"),
-        Mesh3d(assets.mw_gauges.clone()),
-        MeshMaterial3d(assets.microwave_ivory_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn mount(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Dish Mount"),
-        Mesh3d(assets.mw_mount_iron.clone()),
-        MeshMaterial3d(assets.microwave_dark_iron_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn mount_brass(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Dish Mount Brass"),
-        Mesh3d(assets.mw_mount_brass.clone()),
-        MeshMaterial3d(assets.microwave_brass_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn mount_copper(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Dish Mount Copper"),
-        Mesh3d(assets.mw_mount_copper.clone()),
-        MeshMaterial3d(assets.microwave_copper_material.clone()),
-        Transform::IDENTITY,
-        RelEntity(rel_id),
-    )
-}
-
-fn dish(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Dish"),
-        Mesh3d(assets.mw_dish_assembly.clone()),
-        MeshMaterial3d(assets.microwave_brass_material.clone()),
-        Transform::from_translation(-MW_DISH_PIVOT),
-        RelEntity(rel_id),
-    )
-}
-
-fn dish_rim(assets: &PinballDefenseGltfAssets, rel_id: Entity) -> impl Bundle {
-    (
-        Name::new("Dish Rim"),
-        Mesh3d(assets.mw_dish_rim.clone()),
-        MeshMaterial3d(assets.microwave_dark_iron_material.clone()),
-        Transform::from_translation(-MW_DISH_PIVOT),
-        RelEntity(rel_id),
-    )
-}
-
-#[derive(Component)]
-pub(in super::super) struct MicrowaveDishPivot;
-
-#[derive(Component)]
-pub struct SlowDownFlashLight;
-
-fn slow_down_flash_light(g_sett: &GraphicsSettings, rel_id: Entity, range: f32) -> impl Bundle {
-    let emitter = MW_EMITTER_LOCAL - MW_DISH_PIVOT;
-    (
-        Name::new("Slow Down Flash"),
-        SpotLight {
-            intensity: 0.,
-            color: ORANGE_RED.into(),
-            shadow_maps_enabled: g_sett.is_shadows,
-            range,
-            inner_angle: 0.02,
-            outer_angle: 0.8,
-            ..default()
-        },
-        Transform::from_translation(emitter).looking_at(emitter + MW_DISH_AXIS, Vec3::Z),
-        Visibility::Hidden,
-        SlowDownFlashLight,
-        ShotLight,
-        RelEntity(rel_id),
-    )
+        children![
+            part("Trim", &a.mw_boiler_trim, brass),
+            part("Pipes", &a.mw_pipes, copper),
+            part("Gauges", &a.mw_gauges, &a.microwave_ivory_material),
+            part("Dish Mount", &a.mw_mount_iron, iron),
+            part("Dish Mount Brass", &a.mw_mount_brass, brass),
+            part("Dish Mount Copper", &a.mw_mount_copper, copper),
+            pivot,
+        ],
+    ));
 }
 
 pub(in super::super) fn rotate_dish_to_target_system(
-    mut q_pivot: Query<(&mut Transform, &GlobalTransform, &RelEntity), With<MicrowaveDishPivot>>,
-    q_tower: Query<&TargetPos>,
+    mut q_pivot: Query<(&mut Transform, &GlobalTransform, &RelEntity), With<ConeAim>>,
+    q_tower: Query<&AimFirstEnemy>,
 ) {
     for (mut transform, global, rel_id) in q_pivot.iter_mut() {
-        if let Ok(TargetPos(Some(target))) = q_tower.get(rel_id.0) {
-            let direction = *target - global.translation();
+        if let Ok(aim) = q_tower.get(rel_id.0)
+            && let Some(target) = aim.position
+        {
+            let direction = target - global.translation();
             if direction != Vec3::ZERO {
-                transform.rotation = Quat::from_rotation_x(
-                    dish_pitch(direction).clamp(MW_DISH_MIN_ELEVATION, MW_DISH_MAX_ELEVATION),
-                );
+                transform.rotation = Quat::from_rotation_x(dish_pitch(direction));
             }
         }
     }
 }
 
 fn dish_pitch(direction: Vec3) -> f32 {
-    direction.z.atan2(direction.truncate().length()) - MW_DISH_AXIS.z.atan2(MW_DISH_AXIS.y)
-}
-
-pub(in super::super) fn shot_animation_system(
-    time: Res<Time>,
-    q_gun_tower: Query<(Entity, &Targets, &ConeFov), (With<MicrowaveTower>, With<TowerReady>)>,
-    mut q_slow_flash: Query<
-        (&mut Visibility, &mut SpotLight, &RelEntity),
-        With<SlowDownFlashLight>,
-    >,
-) {
-    for (tower_id, targets, fov) in q_gun_tower.iter() {
-        let firing = !targets.0.is_empty();
-        if let Some(mut flash) = get_flash(&mut q_slow_flash, tower_id) {
-            if firing {
-                let sin = (time.elapsed_secs() * 16.).sin();
-                *flash.0 = Visibility::Inherited;
-                flash.1.intensity = (sin + 1.) * 32.;
-                flash.1.outer_angle = fov.0 / 2.;
-                flash.1.inner_angle = fov.0 / 4.;
-            } else if *flash.0 != Visibility::Hidden {
-                *flash.0 = Visibility::Hidden;
-            }
-        }
-    }
-}
-
-fn get_flash<'a>(
-    q_muzzle_flash: &'a mut Query<
-        (&mut Visibility, &mut SpotLight, &RelEntity),
-        With<SlowDownFlashLight>,
-    >,
-    tower_id: Entity,
-) -> Option<(Mut<'a, Visibility>, Mut<'a, SpotLight>, &'a RelEntity)> {
-    q_muzzle_flash
-        .iter_mut()
-        .find(|(_, _, rel_id)| rel_id.0 == tower_id)
+    (direction.z.atan2(direction.truncate().length()) - MW_DISH_AXIS.z.atan2(MW_DISH_AXIS.y))
+        .clamp(MW_DISH_MIN_ELEVATION, MW_DISH_MAX_ELEVATION)
 }
 
 #[cfg(test)]
@@ -248,10 +97,8 @@ mod tests {
 
     #[test]
     fn pitch_is_clamped() {
-        let min =
-            dish_pitch(Vec3::new(0., 0.1, -1.)).clamp(MW_DISH_MIN_ELEVATION, MW_DISH_MAX_ELEVATION);
-        let max =
-            dish_pitch(Vec3::new(0., 1., 2.)).clamp(MW_DISH_MIN_ELEVATION, MW_DISH_MAX_ELEVATION);
+        let min = dish_pitch(Vec3::new(0., 0.1, -1.));
+        let max = dish_pitch(Vec3::new(0., 1., 2.));
         assert!(min == MW_DISH_MIN_ELEVATION);
         assert!(max == MW_DISH_MAX_ELEVATION);
     }

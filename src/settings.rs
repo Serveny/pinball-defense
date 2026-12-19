@@ -11,6 +11,14 @@ pub struct GraphicsSettings {
 pub const BLOOM_INTENSITY: f32 = 0.1;
 
 impl GraphicsSettings {
+    pub fn window_mode(&self) -> bevy::window::WindowMode {
+        use bevy::window::{MonitorSelection, WindowMode};
+        if self.is_fullscreen {
+            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+        } else {
+            WindowMode::Windowed
+        }
+    }
     pub fn bloom_intensity(&self) -> f32 {
         if self.is_bloom { BLOOM_INTENSITY } else { 0. }
     }

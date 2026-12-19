@@ -13,14 +13,6 @@ impl RadialProgressBar {
     pub fn is_fast_forwarding(&self) -> bool {
         self.fast_forward_target.is_some()
     }
-
-    pub(super) fn start_fast_forward(&mut self) {
-        self.fast_forward_target = Some(self.phase + PI);
-    }
-
-    pub(super) fn stop_fast_forward(&mut self) {
-        self.fast_forward_target = None;
-    }
 }
 
 #[derive(Component, Default)]
@@ -89,7 +81,6 @@ fn radial_bar_bundle(
             phase: -PI * (1. - init_val),
             ..default()
         },
-        Progress(init_val),
         RelEntity(rel_id),
     )
 }
@@ -116,10 +107,17 @@ fn radial_icon_bundle(
 const RADIAL_TOLERANCE: f32 = 0.003;
 
 pub(super) fn radial_rotation_system(
-    mut q_progress: Query<(&mut Transform, &Progress, &mut RadialProgressBar)>,
+    mut q_progress: Query<(&mut Transform, &RelEntity, &mut RadialProgressBar)>,
+    owners: Query<Ref<Progress>>,
     time: Res<Time>,
 ) {
-    for (mut trans, progress, mut bar) in q_progress.iter_mut() {
+    for (mut trans, owner, mut bar) in q_progress.iter_mut() {
+        let Ok(progress) = owners.get(owner.0) else {
+            continue;
+        };
+        if progress.is_changed() && !progress.is_added() {
+            bar.fast_forward_target = (progress.0 == 0.).then_some(bar.phase + PI);
+        }
         if let Some(target) = bar.fast_forward_target {
             let remaining = target - bar.phase;
             if remaining <= RADIAL_TOLERANCE {

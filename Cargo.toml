@@ -28,12 +28,10 @@ bevy_asset_loader = "0.28.0"
 avian2d = { version = "0.8.0" }
 bevy_window_title_diagnostics = "0.20.0"
 bevy_tweening = "0.17.0"
-digits_iterator = "0.1.0"
 rand = { version = "0.10.3", features = ["thread_rng"] }
 moonshine-save = "0.8.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 bevy_hanabi = { version = "0.20.0", default-features = false, features = ["3d"] }
-#bevy_debug_grid = "0.1"
 
 [lints.clippy]
 unwrap_used = "warn"

@@ -6,31 +6,24 @@ use crate::AppState;
 use crate::prelude::*;
 use bevy_hanabi::{
     AccelModifier, AlphaMode, Attribute, ColorOverLifetimeModifier, EffectAsset, EffectProperties,
-    EffectSimulation, EffectSpawner, Gradient, LinearDragModifier, Module, OrientMode,
+    EffectSimulation, EffectSpawner, ExprWriter, Gradient, LinearDragModifier, OrientMode,
     OrientModifier, ParticleEffect, ScreenSpaceSizeModifier, SetAttributeModifier,
     SetPositionSphereModifier, ShapeDimension, SimulationCondition, SimulationSpace,
     SizeOverLifetimeModifier, SpawnerSettings,
 };
 
-pub(super) struct HitFxPlugin;
-
-impl Plugin for HitFxPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<HitFxAssets>()
-            .add_systems(
-                Update,
-                (
-                    spawn_hit_fx_system
-                        .after(ball::on_collision_with_ball_system)
-                        .after(ball::enemy_ball_overlap_system)
-                        .before(enemy::on_health_empty_system),
-                    despawn_hit_fx_system,
-                )
-                    .run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(OnExit(AppState::Game), clear_hit_fx_system)
-            .add_systems(OnExit(GameState::GameOver), clear_hit_fx_system);
-    }
+pub(super) fn plugin(app: &mut App) {
+    app.init_resource::<HitFxAssets>().add_systems(
+        Update,
+        (
+            spawn_hit_fx_system
+                .after(ball::on_collision_with_ball_system)
+                .after(ball::enemy_ball_overlap_system)
+                .before(enemy::on_health_empty_system),
+            despawn_hit_fx_system,
+        )
+            .run_if(in_state(GameState::Ingame)),
+    );
 }
 
 #[derive(Resource)]
@@ -52,41 +45,31 @@ impl FromWorld for HitFxAssets {
 }
 
 fn hit_asset(tower: bool) -> EffectAsset {
-    let mut module = Module::default();
+    let writer = ExprWriter::new();
+    let uniform = |min: f32, max: f32| writer.lit(min).uniform(writer.lit(max));
+    let hit_angle = writer.add_property("hit_angle", 0_f32.into());
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    let angle = writer.prop(hit_angle) + uniform(-half_pi, half_pi);
+    let (z, speed, lifetime) = if tower {
+        (
+            uniform(0.15, 0.65),
+            uniform(0.35, 0.85),
+            uniform(0.18, PARTICLE_LIFETIME),
+        )
+    } else {
+        (
+            writer.lit(0.),
+            writer.lit(0.32 / 3.),
+            writer.lit(PARTICLE_LIFETIME),
+        )
+    };
+    let velocity = angle.clone().cos().vec3(angle.sin(), z) * speed;
+    let velocity = velocity.expr();
+    let lifetime = lifetime.expr();
+    let mut module = writer.finish();
     let center = module.lit(Vec3::ZERO);
     let radius = module.lit(0.002);
-    let min_angle = module.lit(-std::f32::consts::FRAC_PI_2);
-    let max_angle = module.lit(std::f32::consts::FRAC_PI_2);
-    let spread = module.uniform(min_angle, max_angle);
-    let hit_angle = module.add_property("hit_angle", 0_f32.into());
-    let hit_angle = module.prop(hit_angle);
-    let angle = module.add(hit_angle, spread);
-    let x = module.cos(angle);
-    let y = module.sin(angle);
-    let z = if tower {
-        let min = module.lit(0.15);
-        let max = module.lit(0.65);
-        module.uniform(min, max)
-    } else {
-        module.lit(0.)
-    };
-    let direction = module.vec3(x, y, z);
-    let speed = if tower {
-        let min = module.lit(0.35);
-        let max = module.lit(0.85);
-        module.uniform(min, max)
-    } else {
-        module.lit(0.32 / 3.)
-    };
-    let velocity = module.mul(direction, speed);
     let age = module.lit(0.);
-    let max_lifetime = module.lit(PARTICLE_LIFETIME);
-    let lifetime = if tower {
-        let min = module.lit(0.18);
-        module.uniform(min, max_lifetime)
-    } else {
-        max_lifetime
-    };
     let drag = module.lit(if tower { 1.5 } else { 3. });
     let accel = AccelModifier::constant(&mut module, Vec3::Z * if tower { -1.8 } else { 0.08 });
 
@@ -95,15 +78,14 @@ fn hit_asset(tower: bool) -> EffectAsset {
         color.add_key(0., Vec4::new(4., 3.6, 2.6, 1.));
         color.add_key(0.15, Vec4::new(3., 1.8, 0.5, 1.));
         color.add_key(0.65, Vec4::new(1.5, 0.35, 0.04, 0.9));
-        color.add_key(1., Vec4::ZERO);
     } else {
         let tint = Vec4::new(1.2, 0.14, 0.05, 1.);
         color.add_key(0., tint * Vec4::new(2., 2., 2., 1.));
         color.add_key(0.15, tint);
-        color.add_key(0.65, tint * Vec4::new(0.8, 0.8, 0.8, 0.8));
-        color.add_key(1., Vec4::ZERO);
+        color.add_key(0.65, tint * 0.8);
     }
 
+    color.add_key(1., Vec4::ZERO);
     let mut size = Gradient::new();
     let initial_size = if tower {
         Vec3::new(10., 1.5, 1.)
@@ -143,12 +125,20 @@ fn hit_asset(tower: bool) -> EffectAsset {
         gradient: size,
         screen_space_size: false,
     })
-    // Hanabi 0.19 ignores the screen_space_size field; apply pixel scaling explicitly.
     .render(ScreenSpaceSizeModifier)
 }
 
 #[derive(Component)]
 struct HitFx(Timer);
+
+impl Default for HitFx {
+    fn default() -> Self {
+        Self(Timer::from_seconds(
+            PARTICLE_LIFETIME + 0.05,
+            TimerMode::Once,
+        ))
+    }
+}
 
 fn spawn_hit_fx_system(
     mut cmds: Commands,
@@ -179,10 +169,9 @@ fn spawn_hit_fx_system(
             Transform::from_translation(contact),
             EffectProperties::default()
                 .with_properties([("hit_angle".to_owned(), outward.y.atan2(outward.x).into())]),
-            HitFx(Timer::from_seconds(
-                PARTICLE_LIFETIME + 0.05,
-                TimerMode::Once,
-            )),
+            HitFx::default(),
+            DespawnOnExit(AppState::Game),
+            DespawnOnExit(GameState::GameOver),
         ));
     }
 }
@@ -193,18 +182,9 @@ fn despawn_hit_fx_system(
     mut effects: Query<(Entity, &EffectSpawner, &mut HitFx)>,
 ) {
     for (entity, spawner, mut effect) in &mut effects {
-        if spawner.has_completed() {
-            effect.0.tick(time.delta());
-            if effect.0.is_finished() {
-                cmds.entity(entity).try_despawn();
-            }
+        if spawner.has_completed() && effect.0.tick(time.delta()).is_finished() {
+            cmds.entity(entity).try_despawn();
         }
-    }
-}
-
-fn clear_hit_fx_system(mut cmds: Commands, effects: Query<Entity, With<HitFx>>) {
-    for entity in &effects {
-        cmds.entity(entity).try_despawn();
     }
 }
 
@@ -256,33 +236,29 @@ mod tests {
             app.world_mut()
                 .write_message(CollisionWithBallEvent(ball, target));
             app.update();
-            let effects: Vec<_> = app
-                .world_mut()
-                .query_filtered::<(Entity, &EffectProperties, &Transform), With<HitFx>>()
-                .iter(app.world())
-                .map(|(entity, properties, transform)| {
-                    (
-                        entity,
-                        properties.get_stored("hit_angle"),
-                        transform.translation,
-                    )
-                })
-                .collect();
-            assert_eq!(effects.len(), 1);
-            for (entity, angle, contact) in effects {
-                assert!(matches!(
-                    angle,
-                    Some(Value::Scalar(ScalarValue::Float(angle)))
-                        if (angle - expected_angle).abs() < 0.00001
-                ));
-                let normal = side.try_normalize().unwrap_or(Vec2::X);
-                let expected_contact =
-                    target_position + (side * 0.08).extend(0.) - normal.extend(0.) * BALL_RADIUS;
-                assert!(contact.distance(expected_contact) < 0.00001);
-                app.world_mut().despawn(entity);
-            }
-            app.world_mut().despawn(ball);
+            let world = app.world_mut();
+            let mut effects =
+                world.query_filtered::<(Entity, &EffectProperties, &Transform), With<HitFx>>();
+            let (entity, properties, transform) = effects.single(world).unwrap();
+            assert!(matches!(
+                properties.get_stored("hit_angle"),
+                Some(Value::Scalar(ScalarValue::Float(angle)))
+                    if (angle - expected_angle).abs() < 0.00001
+            ));
+            let normal = side.try_normalize().unwrap_or(Vec2::X);
+            let expected_contact =
+                target_position + (side * 0.08).extend(0.) - normal.extend(0.) * BALL_RADIUS;
+            assert!(transform.translation.distance(expected_contact) < 0.00001);
+            world.despawn(entity);
+            world.despawn(ball);
         }
+    }
+
+    fn advance(app: &mut App, seconds: f32) {
+        app.world_mut()
+            .resource_mut::<Time<EffectSimulation>>()
+            .advance_by(std::time::Duration::from_secs_f32(seconds));
+        app.update();
     }
 
     #[test]
@@ -293,18 +269,9 @@ mod tests {
         let settings = SpawnerSettings::once(8.0.into());
         let entity = app
             .world_mut()
-            .spawn((
-                EffectSpawner::new(&settings),
-                HitFx(Timer::from_seconds(
-                    PARTICLE_LIFETIME + 0.05,
-                    TimerMode::Once,
-                )),
-            ))
+            .spawn((EffectSpawner::new(&settings), HitFx::default()))
             .id();
-        app.world_mut()
-            .resource_mut::<Time<EffectSimulation>>()
-            .advance_by(std::time::Duration::from_secs(2));
-        app.update();
+        advance(&mut app, 2.);
         assert_eq!(
             app.world().get::<HitFx>(entity).map(|fx| fx.0.elapsed()),
             Some(std::time::Duration::ZERO)
@@ -316,110 +283,68 @@ mod tests {
             .get_mut::<EffectSpawner>(entity)
             .map(|mut spawner| (spawner.tick(0.016, &mut rng), spawner.has_completed()));
         assert_eq!(emitted, Some((8, true)));
-        app.world_mut()
-            .resource_mut::<Time<EffectSimulation>>()
-            .advance_by(std::time::Duration::ZERO);
-        app.update();
-        assert!(app.world().get::<HitFx>(entity).is_some());
-        app.world_mut()
-            .resource_mut::<Time<EffectSimulation>>()
-            .advance_by(std::time::Duration::from_secs_f32(0.3));
-        app.update();
-        assert!(app.world().get::<HitFx>(entity).is_some());
-        app.world_mut()
-            .resource_mut::<Time<EffectSimulation>>()
-            .advance_by(std::time::Duration::from_secs_f32(0.3));
-        app.update();
-        assert!(app.world().get::<HitFx>(entity).is_none());
+        for (seconds, alive) in [(0., true), (0.3, true), (0.3, false)] {
+            advance(&mut app, seconds);
+            assert_eq!(app.world().get::<HitFx>(entity).is_some(), alive);
+        }
     }
 
     #[test]
     fn hits_select_effects_ignore_walls_and_survive_target_despawn() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
-            .init_state::<AppState>()
-            .init_state::<GameState>()
+            .insert_state(AppState::Game)
+            .insert_state(GameState::Ingame)
             .init_resource::<Assets<EffectAsset>>()
             .init_resource::<Time<EffectSimulation>>()
             .add_message::<CollisionWithBallEvent>()
-            .add_plugins(HitFxPlugin);
-        app.world_mut()
-            .resource_mut::<NextState<AppState>>()
-            .set(AppState::Game);
-        app.world_mut()
-            .resource_mut::<NextState<GameState>>()
-            .set(GameState::Ingame);
+            .add_plugins(plugin);
         app.update();
 
-        let ball = app
-            .world_mut()
+        let world = app.world_mut();
+        let ball = world
             .spawn((PinBall, Transform::from_xyz(0.08, 0., -0.02)))
             .id();
-        let tower = app
-            .world_mut()
+        let tower = world
             .spawn((Tower::new(Vec3::ZERO), Transform::default()))
             .id();
-        let enemy = app
-            .world_mut()
+        let enemy = world
             .spawn((Enemy::new(1, EnemyKind::Normal), Transform::default()))
             .id();
-        let wall = app.world_mut().spawn(Transform::default()).id();
-        let missing = app.world_mut().spawn_empty().id();
-        app.world_mut().despawn(missing);
+        let wall = world.spawn(Transform::default()).id();
+        let missing = world.spawn_empty().id();
+        world.despawn(missing);
         for target in [tower, enemy, wall, missing] {
-            app.world_mut()
-                .write_message(CollisionWithBallEvent(ball, target));
+            world.write_message(CollisionWithBallEvent(ball, target));
         }
         app.update();
 
-        let effects: Vec<_> = app
-            .world_mut()
-            .query_filtered::<(&Name, &Transform, Has<Save>, &ParticleEffect), With<HitFx>>()
-            .iter(app.world())
-            .map(|(name, transform, saved, effect)| {
-                (
-                    name.as_str().to_owned(),
-                    transform.translation,
-                    saved,
-                    effect.handle.clone(),
-                )
-            })
-            .collect();
-        assert_eq!(effects.len(), 2);
-        let assets = app.world().resource::<HitFxAssets>();
+        let world = app.world_mut();
+        let mut effects =
+            world.query_filtered::<(&Name, &Transform, Has<Save>, &ParticleEffect), With<HitFx>>();
+        let assets = world.resource::<HitFxAssets>();
         assert_ne!(assets.tower, assets.enemy);
-        for (name, position, saved, handle) in &effects {
-            assert!(name == "Tower Hit" || name == "Enemy Hit");
-            assert_eq!(
-                handle,
-                if name == "Tower Hit" {
-                    &assets.tower
-                } else {
-                    &assets.enemy
-                }
-            );
-            let height = if name == "Tower Hit" { 0. } else { 0.025 };
-            assert!(position.distance(Vec3::new(0.06, 0., height)) < 0.0001);
+        assert_eq!(effects.iter(world).count(), 2);
+        for (name, height, handle) in [
+            ("Tower Hit", 0., &assets.tower),
+            ("Enemy Hit", 0.025, &assets.enemy),
+        ] {
+            let (_, tf, saved, effect) = effects
+                .iter(world)
+                .find(|(n, ..)| n.as_str() == name)
+                .unwrap();
+            assert_eq!(&effect.handle, handle);
+            assert!(tf.translation.distance(Vec3::new(0.06, 0., height)) < 0.0001);
             assert!(!saved);
         }
-        assert!(effects.iter().any(|effect| effect.0 == "Tower Hit"));
-        assert!(effects.iter().any(|effect| effect.0 == "Enemy Hit"));
-
-        app.world_mut().despawn(enemy);
-        app.world_mut().despawn(tower);
+        world.despawn(enemy);
+        world.despawn(tower);
         app.update();
-        assert_eq!(
-            app.world_mut().query::<&HitFx>().iter(app.world()).count(),
-            2
-        );
-
+        assert_eq!(effects.iter(app.world()).count(), 2);
         app.world_mut()
             .resource_mut::<NextState<AppState>>()
             .set(AppState::MainMenu);
         app.update();
-        assert_eq!(
-            app.world_mut().query::<&HitFx>().iter(app.world()).count(),
-            0
-        );
+        assert_eq!(effects.iter(app.world()).count(), 0);
     }
 }

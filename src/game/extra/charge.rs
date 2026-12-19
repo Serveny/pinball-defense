@@ -1,13 +1,9 @@
-use super::ExtraField;
-use super::ExtraFieldFireEvent;
-use super::KINDS;
 use super::effects::ActiveEffects;
+use super::{ExtraFieldFireEvent, ExtraFieldKind};
 use crate::game::IngameTime;
 use crate::game::audio::SoundEvent;
 use crate::game::ball::CollisionWithBallEvent;
-use crate::game::progress::{
-    ProgressBarCountUpEvent, ProgressBarFullEvent, ProgressBarResetEvent, RadialProgressBar,
-};
+use crate::game::progress::{ProgressBarCountUpEvent, ProgressBarFullEvent, RadialProgressBar};
 use crate::prelude::*;
 use crate::utils::RelEntity;
 
@@ -19,7 +15,7 @@ pub(super) fn on_charge_system(
     mut prog_bar_ev: MessageWriter<ProgressBarCountUpEvent>,
     mut sound_ev: MessageWriter<SoundEvent>,
     mut evr: MessageReader<CollisionWithBallEvent>,
-    q_field: Query<&ExtraField>,
+    q_field: Query<&ExtraFieldKind, With<Collider>>,
     q_bar: Query<(&RelEntity, &RadialProgressBar)>,
     effects: Res<ActiveEffects>,
     ig_time: Res<IngameTime>,
@@ -29,12 +25,12 @@ pub(super) fn on_charge_system(
             let fast_forwarding = q_bar
                 .iter()
                 .any(|(rel, bar)| rel.0 == *id && bar.is_fast_forwarding());
-            if effects.is_active(**ig_time, field.kind()) || fast_forwarding {
+            if effects.is_active(**ig_time, *field) || fast_forwarding {
                 continue;
             }
-            prog_bar_ev.write(ProgressBarCountUpEvent::new(
+            prog_bar_ev.write(ProgressBarCountUpEvent(
                 *id,
-                effects.progress_amount(**ig_time, charge_amount(field.kind().hits_needed())),
+                effects.progress_amount(**ig_time, charge_amount(field.hits_needed())),
             ));
             sound_ev.write(SoundEvent::ExtraFieldHit);
         }
@@ -44,35 +40,12 @@ pub(super) fn on_charge_system(
 pub(super) fn on_fire_system(
     mut fire_ev: MessageWriter<ExtraFieldFireEvent>,
     mut evr: MessageReader<ProgressBarFullEvent>,
-    q_field: Query<&ExtraField>,
+    q_field: Query<&ExtraFieldKind, With<Collider>>,
 ) {
     for ProgressBarFullEvent(id) in evr.read() {
         if let Ok(field) = q_field.get(*id) {
-            fire_ev.write(ExtraFieldFireEvent(field.kind()));
+            fire_ev.write(ExtraFieldFireEvent(*field));
         }
-    }
-}
-
-pub(super) fn rewind_on_effect_end_system(
-    mut reset_ev: MessageWriter<ProgressBarResetEvent>,
-    effects: Res<ActiveEffects>,
-    ig_time: Res<IngameTime>,
-    mut prev_active: Local<[bool; 4]>,
-    q_field: Query<(Entity, &ExtraField)>,
-) {
-    for (i, kind) in KINDS.into_iter().enumerate() {
-        let now_active = effects.is_active(**ig_time, kind);
-        let Some(prev) = prev_active.get_mut(i) else {
-            continue;
-        };
-        if *prev && !now_active {
-            for (field_id, field) in q_field.iter() {
-                if field.kind() == kind {
-                    reset_ev.write(ProgressBarResetEvent::new(field_id));
-                }
-            }
-        }
-        *prev = now_active;
     }
 }
 
@@ -90,34 +63,27 @@ mod tests {
 
     #[test]
     fn ball_hit_on_extra_field_emits_count_up_event() {
-        #[derive(Resource, Default)]
-        struct Collected(Vec<Entity>);
-
-        fn collect(mut evr: MessageReader<ProgressBarCountUpEvent>, mut col: ResMut<Collected>) {
-            for ev in evr.read() {
-                col.0.push(ev.rel_id());
-            }
-        }
-
         let mut app = App::new();
         app.add_message::<ProgressBarCountUpEvent>()
             .add_message::<CollisionWithBallEvent>()
             .add_message::<SoundEvent>()
             .init_resource::<ActiveEffects>()
             .init_resource::<IngameTime>()
-            .init_resource::<Collected>()
-            .add_systems(Update, (on_charge_system, collect).chain());
+            .add_systems(Update, on_charge_system);
 
-        let kind = crate::game::extra::ExtraFieldKind::SlowDown;
-        let field_id = app.world_mut().spawn(ExtraField { kind }).id();
-        let ball_id = app.world_mut().spawn_empty().id();
-
-        app.world_mut()
-            .write_message(CollisionWithBallEvent(ball_id, field_id));
+        let world = app.world_mut();
+        let field_id = world
+            .spawn((ExtraFieldKind::SlowDown, Collider::circle(0.071)))
+            .id();
+        let locked = world.spawn(ExtraFieldKind::InstaKill).id();
+        let ball = world.spawn_empty().id();
+        for field in [field_id, locked] {
+            world.write_message(CollisionWithBallEvent(ball, field));
+        }
         app.update();
-
-        let events = &app.world().resource::<Collected>().0;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0], field_id);
+        let events = app.world().resource::<Messages<ProgressBarCountUpEvent>>();
+        let mut ids = events.iter_current_update_messages().map(|ev| ev.0);
+        assert_eq!(ids.next(), Some(field_id));
+        assert_eq!(ids.next(), None);
     }
 }

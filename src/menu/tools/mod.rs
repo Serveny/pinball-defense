@@ -1,51 +1,34 @@
 use crate::prelude::*;
-use crate::utils::GameColor;
 use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::picking::hover::Hovered;
+use bevy::text::{FontSize, FontSourceTemplate};
+use bevy::ui::auto_directional_navigation::AutoDirectionalNavigation;
 
 pub mod checkbox;
-pub mod keybox;
 pub mod menu_btn;
-pub mod row;
 pub mod scrollbar;
 pub mod sliders;
 
-#[derive(Component, Clone, Default)]
-pub struct PropIndex(usize);
-
-#[derive(Component, Clone, Default)]
-pub struct Active;
-
-#[derive(Component, Clone, Default)]
-pub struct Focusable;
-
-pub fn focus_hover_system(
-    focus: Res<InputFocus>,
-    mut q: Query<(Entity, &mut BorderColor, Option<&Hovered>), With<Focusable>>,
-) {
-    for (entity, mut border, hovered) in &mut q {
-        let active = focus.get() == Some(entity) || hovered.is_some_and(|h| h.0);
-        border.set_all(if active {
-            GameColor::WHITE
-        } else {
-            GameColor::GOLD
-        });
+pub fn label(
+    assets: &PinballDefenseAssets,
+    text: impl Into<String>,
+    size: f32,
+    color: Color,
+) -> impl Scene {
+    let font = FontSourceTemplate::Handle(assets.menu_font.clone().into());
+    let text = text.into();
+    bsn! {
+        Text({text})
+        TextFont { font: {font}, font_size: FontSize::Px({size}) }
+        TextColor({color})
     }
 }
 
 pub fn hover_focus_system(
-    q_hovered: Query<(Entity, Option<&Hovered>)>,
-    mut last_hovered: Local<Option<Entity>>,
+    hovered: Query<(Entity, &Hovered), (Changed<Hovered>, With<AutoDirectionalNavigation>)>,
     mut focus: ResMut<InputFocus>,
 ) {
-    let hovered = q_hovered
-        .iter()
-        .find(|(_, h)| h.is_some_and(|h| h.0))
-        .map(|(e, _)| e);
-    if hovered != *last_hovered {
-        *last_hovered = hovered;
-        if let Some(target) = hovered {
-            focus.set(target, FocusCause::Navigated);
-        }
+    if let Some((id, _)) = hovered.iter().find(|(_, hovered)| hovered.0) {
+        focus.set(id, FocusCause::Navigated);
     }
 }

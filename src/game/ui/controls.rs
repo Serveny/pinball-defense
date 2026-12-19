@@ -1,310 +1,181 @@
-use super::project_3d_to_2d_screen;
-use crate::game::KeyboardControls;
-use crate::game::ball_starter::BallSpawn;
-use crate::game::camera::PinballCamera;
-use crate::game::controls::InputKind;
-use crate::game::flipper::FlipperType;
+use super::{UiState, project_3d_to_2d_screen};
+use crate::game::{
+    KeyboardControls, ball_starter::BallSpawn, camera::PinballCamera, controls::InputKind,
+    flipper::FlipperType,
+};
+use crate::menu::{MenuState, tools::label};
 use crate::prelude::*;
 use crate::utils::GameColor;
-use bevy::text::{FontSize, FontSourceTemplate};
-use bevy::window::WindowResized;
-use std::time::Duration;
 
-#[derive(Component, Clone, Default)]
-pub struct ControlsUi;
-
-const HIDE_DELAY_SECS: f32 = 7.;
-const FADE_DURATION_SECS: f32 = 2.;
+const FADE_SECS: f32 = 2.;
+const HEIGHT: f32 = 42.;
 
 #[derive(Resource)]
-pub struct ControlsUiFade {
-    timer: Timer,
+pub(super) struct ControlsFade(Timer);
+
+#[derive(Component)]
+pub(super) struct UiKey {
+    kind: InputKind,
+    anchor: Anchor,
 }
 
-impl Default for ControlsUiFade {
-    fn default() -> Self {
-        Self {
-            timer: Timer::new(
-                Duration::from_secs_f32(HIDE_DELAY_SECS + FADE_DURATION_SECS),
-                TimerMode::Once,
-            ),
-        }
-    }
-}
-
-impl ControlsUiFade {
-    pub fn reset(&mut self) {
-        self.timer.reset();
-    }
-
-    fn alpha(&self) -> f32 {
-        let elapsed = self.timer.elapsed_secs();
-        if elapsed <= HIDE_DELAY_SECS {
-            1.
-        } else {
-            let fade_t = (elapsed - HIDE_DELAY_SECS) / FADE_DURATION_SECS;
-            (1. - fade_t).max(0.)
-        }
-    }
-
-    fn finished(&self) -> bool {
-        Timer::just_finished(&self.timer)
-    }
+#[derive(Clone, Copy)]
+enum Anchor {
+    TopLeft,
+    TopRight(u8),
+    Flipper(FlipperType),
+    Launcher,
 }
 
 #[derive(Component, Clone, Default)]
-pub(super) struct FadeableColor(Color);
+pub(super) struct Fadeable;
 
-pub fn spawn(mut cmds: Commands, ctl: Res<KeyboardControls>, assets: Res<PinballDefenseAssets>) {
-    use FieldPos::{Invisible, TopLeft, TopRight};
+pub(super) fn spawn(
+    mut cmds: Commands,
+    ctl: Res<KeyboardControls>,
+    assets: Res<PinballDefenseAssets>,
+) {
+    use Anchor::*;
     use GamepadButton::{East, LeftTrigger, RightTrigger, Start};
-    let keys = [
-        (KeyId::Key(ctl.flipper_left), Invisible, "Flipper Left"),
-        (KeyId::Key(ctl.flipper_right), Invisible, "Flipper Right"),
-        (KeyId::Key(ctl.charge_ball_starter), Invisible, "Start"),
-        (KeyId::Key(ctl.menu), TopLeft, "Menu"),
-        (KeyId::Key(ctl.pause), TopRight(0), "Pause"),
-        (KeyId::Key(ctl.toggle_key_ui), TopRight(1), "Toggle Keys UI"),
-        (KeyId::Button(LeftTrigger), Invisible, "Flipper Left"),
-        (KeyId::Button(RightTrigger), Invisible, "Flipper Right"),
-        (KeyId::Button(East), Invisible, "Start"),
-        (KeyId::Button(Start), TopLeft, "Menu"),
-        (KeyId::Button(Start), TopRight(0), "Pause"),
-    ];
-    for (key, pos, text) in keys {
-        cmds.spawn_scene(key_scene(key, &assets, pos, text))
-            .insert(UiKey(key));
-    }
-}
-
-pub fn despawn(mut cmds: Commands, q_ui: Query<Entity, With<ControlsUi>>) {
-    for id in &q_ui {
-        cmds.entity(id).despawn();
-    }
-}
-
-type QKeys<'w, 's, 'a> = Query<'w, 's, (&'a mut Node, &'a ComputedNode, &'a UiKey)>;
-
-pub fn keys_to_pos_system(
-    q_keys: QKeys,
-    controls: Res<KeyboardControls>,
-    kind: Res<InputKind>,
-    q_cam: Query<(&GlobalTransform, &Camera), (With<PinballCamera>, Changed<Transform>)>,
-    q_flipper: Query<(&GlobalTransform, &FlipperType)>,
-    ball_spawn: Res<BallSpawn>,
-) {
-    if let Ok(cam) = q_cam.single() {
-        keys_to_pos(q_keys, controls, *kind, cam, q_flipper, ball_spawn);
-    }
-}
-
-pub(super) fn update_keys_pos_system(
-    q_keys: QKeys,
-    controls: Res<KeyboardControls>,
-    kind: Res<InputKind>,
-    q_cam: Query<(&GlobalTransform, &Camera), With<PinballCamera>>,
-    q_flipper: Query<(&GlobalTransform, &FlipperType)>,
-    ball_spawn: Res<BallSpawn>,
-) {
-    if let Ok(cam) = q_cam.single() {
-        keys_to_pos(q_keys, controls, *kind, cam, q_flipper, ball_spawn);
-    }
-}
-
-fn keys_to_pos(
-    mut q_keys: QKeys,
-    controls: Res<KeyboardControls>,
-    kind: InputKind,
-    cam: (&GlobalTransform, &Camera),
-    q_flipper: Query<(&GlobalTransform, &FlipperType)>,
-    ball_spawn: Res<BallSpawn>,
-) {
-    let (cam_trans, cam) = cam;
-    let (fl_left, fl_right, start) = match kind {
-        InputKind::Keyboard => (
-            KeyId::Key(controls.flipper_left),
-            KeyId::Key(controls.flipper_right),
-            KeyId::Key(controls.charge_ball_starter),
+    cmds.insert_resource(ControlsFade(Timer::from_seconds(
+        7. + FADE_SECS,
+        TimerMode::Once,
+    )));
+    for (text, anchor, key, button) in [
+        (
+            "Flipper Left",
+            Flipper(FlipperType::Left),
+            ctl.flipper_left,
+            Some(LeftTrigger),
         ),
-        InputKind::Gamepad => (
-            KeyId::Button(GamepadButton::LeftTrigger),
-            KeyId::Button(GamepadButton::RightTrigger),
-            KeyId::Button(GamepadButton::East),
+        (
+            "Flipper Right",
+            Flipper(FlipperType::Right),
+            ctl.flipper_right,
+            Some(RightTrigger),
         ),
-    };
-    q_flipper
-        .iter()
-        .for_each(|(obj_trans, f_type)| match f_type {
-            FlipperType::Left => set_projected_pos(
-                fl_left,
-                &mut q_keys,
-                obj_trans.compute_transform().translation,
-                cam_trans,
-                cam,
-            ),
-            FlipperType::Right => {
-                set_projected_pos(
-                    fl_right,
-                    &mut q_keys,
-                    obj_trans.compute_transform().translation,
-                    cam_trans,
-                    cam,
-                );
-            }
-        });
-    set_projected_pos(start, &mut q_keys, ball_spawn.0, cam_trans, cam);
-}
-
-fn set_projected_pos(
-    key: KeyId,
-    q_keys: &mut QKeys,
-    obj_pos: Vec3,
-    cam_trans: &GlobalTransform,
-    cam: &Camera,
-) {
-    let Some((mut ui_style, computed, _)) =
-        q_keys.iter_mut().find(|(_, _, ui_key)| ui_key.0 == key)
-    else {
-        debug!("UI key {key:?} not found");
-        return;
-    };
-    let screen_pos = project_3d_to_2d_screen(obj_pos, cam_trans, cam);
-    let half = computed.size() * computed.inverse_scale_factor() * 0.5;
-    ui_style.left = Val::Px(screen_pos.x - half.x);
-    ui_style.top = Val::Px(screen_pos.y - half.y);
-}
-
-#[derive(Default, Debug, PartialEq, Eq, Hash, Clone, Copy)]
-enum FieldPos {
-    #[default]
-    TopLeft,
-    TopRight(u8),
-    Invisible,
-}
-
-const FIELD_HEIGHT_PX: f32 = 42.;
-
-#[derive(Component, Debug, PartialEq, Eq, Hash, Clone, Copy)]
-pub struct UiKey(KeyId);
-
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
-enum KeyId {
-    Key(KeyCode),
-    Button(GamepadButton),
-}
-
-impl KeyId {
-    fn label(self) -> String {
-        match self {
-            KeyId::Key(k) => format!("{k:?}").replace("Key", ""),
-            KeyId::Button(b) => format!("{b:?}"),
+        ("Start", Launcher, ctl.charge_ball_starter, Some(East)),
+        ("Menu", TopLeft, ctl.menu, Some(Start)),
+        ("Pause", TopRight(0), ctl.pause, Some(Start)),
+        ("Toggle Keys UI", TopRight(1), ctl.toggle_key_ui, None),
+    ] {
+        let mut spawn = |kind, key: String| {
+            cmds.spawn_scene(key_scene(&assets, anchor, text, key))
+                .insert((UiKey { kind, anchor }, DespawnOnExit(UiState::Controls)));
+        };
+        spawn(InputKind::Keyboard, format!("{key:?}").replace("Key", ""));
+        if let Some(button) = button {
+            spawn(InputKind::Gamepad, format!("{button:?}"));
         }
     }
 }
 
-fn key_scene(key: KeyId, assets: &PinballDefenseAssets, pos: FieldPos, text: &str) -> impl Scene {
-    let font = || FontSourceTemplate::Handle(assets.menu_font.clone().into());
-    let (font_text, font_label) = (font(), font());
-    let text = format!("{text} ");
-    let label = key.label();
-    let (top, left, right) = field_offsets(pos);
+fn key_scene(assets: &PinballDefenseAssets, anchor: Anchor, text: &str, key: String) -> impl Scene {
+    let (top, left, right) = match anchor {
+        Anchor::TopLeft => (Val::Px(10.), Val::Px(10.), Val::Auto),
+        Anchor::TopRight(i) => (
+            Val::Px(10. + f32::from(i) * (HEIGHT + 5.)),
+            Val::Auto,
+            Val::Px(10.),
+        ),
+        _ => (Val::Percent(100.), Val::Percent(100.), Val::Auto),
+    };
     bsn! {
         Name::new("UI Key")
-        ControlsUi
         Node {
             position_type: PositionType::Absolute,
-            height: Val::Px(FIELD_HEIGHT_PX),
+            height: Val::Px(HEIGHT),
             top: {top},
             left: {left},
             right: {right},
         }
         Children [
-            Text({text})
-            TextFont { font: {font_text}, font_size: FontSize::Px(40.) }
-            TextColor({GameColor::WHITE})
-            FadeableColor({GameColor::WHITE})
+            @label(assets, format!("{text} "), 40., GameColor::WHITE)
+            Fadeable
             --
             Node {
-                height: Val::Px(FIELD_HEIGHT_PX),
+                height: Val::Px(HEIGHT),
                 border: UiRect::all(Val::Px(4.)),
                 padding: UiRect::new(Val::Px(4.), Val::Px(8.), Val::Px(0.), Val::Px(4.)),
             }
             BorderColor::from(GameColor::WHITE)
-            FadeableColor({GameColor::WHITE})
+            Fadeable
             Children [
-                Text({label})
-                TextFont { font: {font_label}, font_size: FontSize::Px(32.) }
-                TextColor({GameColor::WHITE})
-                FadeableColor({GameColor::WHITE})
+                @label(assets, key, 32., GameColor::WHITE)
+                Fadeable
             ]
         ]
     }
 }
 
-fn field_offsets(pos: FieldPos) -> (Val, Val, Val) {
-    match pos {
-        FieldPos::TopLeft => (Val::Px(10.), Val::Px(10.), Val::Auto),
-        FieldPos::TopRight(i) => (
-            Val::Px(10. + f32::from(i) * (FIELD_HEIGHT_PX + 5.)),
-            Val::Auto,
-            Val::Px(10.),
-        ),
-        FieldPos::Invisible => (Val::Percent(100.), Val::Percent(100.), Val::Auto),
-    }
-}
-
-pub(super) fn on_resize_system(
-    mut resize_reader: MessageReader<WindowResized>,
-    q_keys: QKeys,
-    controls: Res<KeyboardControls>,
+pub(super) fn position(
+    mut keys: Query<(&UiKey, &mut Node, &ComputedNode, &mut Visibility)>,
     kind: Res<InputKind>,
-    q_cam: Query<(&GlobalTransform, &Camera), With<PinballCamera>>,
-    q_flipper: Query<(&GlobalTransform, &FlipperType)>,
+    menu: Res<State<MenuState>>,
+    camera: Query<(&GlobalTransform, &Camera), With<PinballCamera>>,
+    flippers: Query<(&GlobalTransform, &FlipperType)>,
     ball_spawn: Res<BallSpawn>,
 ) {
-    if resize_reader.read().next().is_some()
-        && let Ok(cam) = q_cam.single()
-    {
-        keys_to_pos(q_keys, controls, *kind, cam, q_flipper, ball_spawn);
+    for (key, mut node, computed, mut visibility) in &mut keys {
+        *visibility = if **menu == MenuState::None {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if key.kind != *kind {
+            node.display = Display::None;
+            continue;
+        }
+        node.display = Display::Flex;
+        let Ok((transform, camera)) = camera.single() else {
+            continue;
+        };
+        let pos = match key.anchor {
+            Anchor::Flipper(side) => flippers
+                .iter()
+                .find(|(_, f)| **f == side)
+                .map(|(t, _)| t.translation()),
+            Anchor::Launcher => Some(ball_spawn.0),
+            _ => None,
+        };
+        if let Some(pos) = pos {
+            let half = computed.size() * computed.inverse_scale_factor() * 0.5;
+            let screen = project_3d_to_2d_screen(pos, transform, camera) - half;
+            let left = match (key.anchor, camera.logical_viewport_size()) {
+                (Anchor::Flipper(FlipperType::Left), Some(size)) => {
+                    screen.x.min(size.x * 0.5 - 10. - 2. * half.x)
+                }
+                (Anchor::Flipper(FlipperType::Right), Some(size)) => {
+                    screen.x.max(size.x * 0.5 + 10.)
+                }
+                _ => screen.x,
+            };
+            node.left = Val::Px(left);
+            node.top = Val::Px(screen.y);
+        }
     }
 }
 
-pub(super) fn switch_input_kind_system(
-    kind: Res<InputKind>,
-    mut q_keys: Query<(&UiKey, &mut Node)>,
+pub(super) fn fade(
+    mut fade: ResMut<ControlsFade>,
+    mut texts: Query<&mut TextColor, With<Fadeable>>,
+    mut borders: Query<&mut BorderColor, With<Fadeable>>,
+    time: Res<Time>,
+    mut next: ResMut<NextState<UiState>>,
 ) {
-    if !kind.is_changed() {
+    let timer = fade.0.tick(time.delta());
+    let alpha = timer.remaining_secs() / FADE_SECS;
+    if alpha > 1. {
         return;
     }
-    for (ui_key, mut node) in q_keys.iter_mut() {
-        let matches = matches!(
-            (ui_key.0, *kind),
-            (KeyId::Key(_), InputKind::Keyboard) | (KeyId::Button(_), InputKind::Gamepad)
-        );
-        node.display = if matches {
-            Display::Flex
-        } else {
-            Display::None
-        };
+    let color = GameColor::WHITE.with_alpha(alpha);
+    for mut text in &mut texts {
+        text.0 = color;
     }
-}
-
-pub(super) fn auto_hide_system(
-    mut fade: ResMut<ControlsUiFade>,
-    mut q_fadeable: Query<(&FadeableColor, &mut TextColor)>,
-    mut q_border: Query<(&FadeableColor, &mut BorderColor)>,
-    time: Res<Time>,
-    mut set_ui_state: ResMut<NextState<crate::game::ui::UiState>>,
-) {
-    fade.timer.tick(time.delta());
-    let alpha = fade.alpha();
-    for (base, mut color) in q_fadeable.iter_mut() {
-        color.0 = base.0.with_alpha(base.0.alpha() * alpha);
+    for mut border in &mut borders {
+        border.set_all(color);
     }
-    for (base, mut border) in q_border.iter_mut() {
-        *border = BorderColor::from(base.0.with_alpha(base.0.alpha() * alpha));
-    }
-    if fade.finished() {
-        set_ui_state.set(crate::game::ui::UiState::None);
+    if timer.just_finished() {
+        next.set(UiState::None);
     }
 }

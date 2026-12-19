@@ -1,26 +1,22 @@
 use super::audio::SoundEvent;
 use super::ball::CollisionWithBallEvent;
-use super::events::collision::GameLayer;
+use super::extra::field_sensor;
 use super::level::LevelHub;
 use super::tower::TowerType;
 use super::world::QueryWorld;
-use super::{EventState, GameState};
+use super::{GameState, events_active};
 use crate::prelude::*;
 
-pub struct UnlockPlugin;
-
-impl Plugin for UnlockPlugin {
-    fn build(&self, app: &mut App) {
-        app.register_type::<TowerUnlocks>()
-            .add_message::<TowerUnlockedEvent>()
-            .add_systems(OnEnter(GameState::Init), |mut cmds: Commands| {
-                cmds.insert_resource(TowerUnlocks::default());
-            })
-            .add_systems(
-                Update,
-                (spawn_fields_system, on_field_hit_system).run_if(in_state(EventState::Active)),
-            );
-    }
+pub fn plugin(app: &mut App) {
+    app.register_type::<TowerUnlocks>()
+        .add_message::<TowerUnlockedEvent>()
+        .add_systems(OnEnter(GameState::Init), |mut cmds: Commands| {
+            cmds.insert_resource(TowerUnlocks::default());
+        })
+        .add_systems(
+            Update,
+            (spawn_fields_system, on_field_hit_system).run_if(events_active),
+        );
 }
 
 #[derive(Resource, Default, Reflect)]
@@ -45,39 +41,21 @@ impl TowerUnlocks {
     }
 
     fn is_unlocked(&self, kind: TowerType) -> bool {
-        match kind {
-            TowerType::Gun => true,
-            TowerType::Tesla => self.tesla,
-            TowerType::Microwave => self.microwave,
-        }
+        self.available().any(|available| available == kind)
     }
 
-    fn unlock(&mut self, kind: TowerType) {
-        match kind {
-            TowerType::Gun => {}
-            TowerType::Tesla => self.tesla = true,
-            TowerType::Microwave => self.microwave = true,
-        }
+    fn unlock(&mut self, kind: TowerType) -> bool {
+        let unlocked = match kind {
+            TowerType::Gun => return false,
+            TowerType::Tesla => &mut self.tesla,
+            TowerType::Microwave => &mut self.microwave,
+        };
+        !std::mem::replace(unlocked, true)
     }
 }
 
 #[derive(Component)]
 struct UnlockField(TowerType);
-
-const FIELDS: [(TowerType, u32, Vec3, Color); 2] = [
-    (
-        TowerType::Tesla,
-        2,
-        Vec3::new(0.1, -0.35, -0.048),
-        Color::srgb_u8(35, 190, 245),
-    ),
-    (
-        TowerType::Microwave,
-        3,
-        Vec3::new(0.1, -0.2, -0.048),
-        Color::srgb_u8(245, 110, 90),
-    ),
-];
 
 fn spawn_fields_system(
     mut cmds: Commands,
@@ -93,47 +71,52 @@ fn spawn_fields_system(
         return;
     }
     let Ok(world) = q_world.single() else { return };
-    for (kind, required_level, pos, color) in FIELDS {
+    let fields = [
+        (
+            TowerType::Tesla,
+            2,
+            -0.35,
+            Color::srgb_u8(35, 190, 245),
+            &textures.tesla_unlock_icon,
+        ),
+        (
+            TowerType::Microwave,
+            3,
+            -0.2,
+            Color::srgb_u8(245, 110, 90),
+            &textures.microwave_unlock_icon,
+        ),
+    ];
+    for (kind, required_level, y, color, texture) in fields {
         if level.level() < required_level
             || unlocks.is_unlocked(kind)
             || q_fields.iter().any(|field| field.0 == kind)
         {
             continue;
         }
-        let texture = match kind {
-            TowerType::Tesla => &textures.tesla_unlock_icon,
-            TowerType::Microwave => &textures.microwave_unlock_icon,
-            TowerType::Gun => continue,
-        };
-        cmds.entity(world).with_children(|p| {
-            p.spawn((
-                Name::new("Tower Unlock Field"),
-                UnlockField(kind),
-                Transform::from_translation(pos),
-                Mesh3d(assets.extra_field_ring.clone()),
-                MeshMaterial3d(mats.add(StandardMaterial {
-                    base_color: color,
-                    emissive: color.to_linear() * 4.,
-                    ..default()
-                })),
-                Sensor,
-                Collider::circle(0.071),
-                CollisionEventsEnabled,
-                CollisionLayers::new(GameLayer::Map, GameLayer::Ball),
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Mesh3d(assets.extra_field.clone()),
-                    MeshMaterial3d(mats.add(StandardMaterial {
-                        base_color_texture: Some(texture.clone()),
-                        alpha_mode: AlphaMode::Blend,
-                        unlit: true,
-                        ..default()
-                    })),
-                    Transform::from_translation(Vec3::new(0., 0., 0.009)),
-                ));
-            });
-        });
+        cmds.spawn((
+            ChildOf(world),
+            Name::new("Tower Unlock Field"),
+            UnlockField(kind),
+            Transform::from_xyz(0.1, y, -0.048),
+            Mesh3d(assets.extra_field_ring.clone()),
+            MeshMaterial3d(mats.add(StandardMaterial {
+                base_color: color,
+                emissive: color.to_linear() * 4.,
+                ..default()
+            })),
+            field_sensor(),
+        ))
+        .with_child((
+            Mesh3d(assets.extra_field.clone()),
+            MeshMaterial3d(mats.add(StandardMaterial {
+                base_color_texture: Some(texture.clone()),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..default()
+            })),
+            Transform::from_xyz(0., 0., 0.009),
+        ));
     }
 }
 
@@ -147,12 +130,11 @@ fn on_field_hit_system(
 ) {
     for CollisionWithBallEvent(_, id) in hits.read() {
         if let Ok((field, transform)) = q_fields.get(*id) {
-            if !unlocks.is_unlocked(field.0) {
-                unlocks.unlock(field.0);
+            if unlocks.unlock(field.0) {
                 events.write(TowerUnlockedEvent(field.0, transform.translation));
                 sounds.write(SoundEvent::PbMenuActive);
             }
-            cmds.entity(*id).despawn();
+            cmds.entity(*id).try_despawn();
         }
     }
 }

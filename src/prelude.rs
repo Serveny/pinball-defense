@@ -19,3 +19,15 @@ mod macros {
 
     pub(crate) use log;
 }
+
+pub fn part(
+    name: &'static str,
+    mesh: &Handle<Mesh>,
+    material: &Handle<StandardMaterial>,
+) -> impl Bundle + use<> {
+    (
+        Name::new(name),
+        Mesh3d(mesh.clone()),
+        MeshMaterial3d(material.clone()),
+    )
+}

@@ -1,16 +1,5 @@
-use ball::BallPlugin;
-//#[cfg(debug_assertions)]
-//use bevy_debug_grid::*;
-use self::analog_counter::AnalogCounterPlugin;
-use self::audio::AudioPlugin;
 use self::ball::PinBall;
-use self::ball_starter::BallStarterPlugin;
-use self::camera::PinballCameraPlugin;
-use self::flipper::FlipperPlugin;
 use self::game_over::GameOverScreen;
-use self::health::HealthPlugin;
-use self::level::LevelPlugin;
-use self::light::LightPlugin;
 pub use self::save::{
     list_saves, load_game, next_save_path, save_game, spawn_save_screenshot, thumbnail_path,
 };
@@ -19,19 +8,8 @@ use self::world::{PinballWorld, spawn_pinball_world};
 use crate::AppState;
 use crate::prelude::*;
 use crate::settings::GraphicsSettings;
-use controls::ControlsPlugin;
 pub use controls::KeyboardControls;
-use enemy::EnemyPlugin;
-use events::PinballEventsPlugin;
-use pinball_menu::PinballMenuPlugin;
-use player_life::PlayerLifePlugin;
-use progress::ProgressPlugin;
-use save::SavePlugin;
-use stats::StatsPlugin;
 use std::f32::consts::PI;
-use tower::TowerPlugin;
-use unlock::UnlockPlugin;
-use wave::WavePlugin;
 
 mod analog_counter;
 mod audio;
@@ -49,10 +27,10 @@ mod health;
 mod hit_fx;
 mod level;
 mod light;
+mod particles;
 mod pinball_menu;
 mod player_life;
 mod progress;
-mod road;
 mod save;
 mod stats;
 mod tower;
@@ -62,7 +40,7 @@ mod wave;
 mod world;
 
 #[derive(States, PartialEq, Eq, Clone, Copy, Debug, Hash, Default)]
-enum GameState {
+pub(crate) enum GameState {
     #[default]
     None,
     Init,
@@ -71,89 +49,65 @@ enum GameState {
     GameOver,
 }
 
-#[derive(States, PartialEq, Eq, Clone, Copy, Debug, Hash, Default)]
-enum EventState {
-    #[default]
-    Inactive,
-    Active,
+fn events_active(state: Res<State<GameState>>) -> bool {
+    matches!(state.get(), GameState::Ingame | GameState::Pause)
 }
-pub struct GamePlugin;
 
-impl Plugin for GamePlugin {
-    fn build(&self, app: &mut App) {
-        app.init_state::<GameState>()
-            .init_state::<EventState>()
-            .add_message::<PauseGameEvent>()
-            .add_message::<ResumeGameEvent>()
-            .init_resource::<IngameTime>()
-            .add_plugins((
-                AssetsPlugin,
-                BallPlugin,
-                PinballCameraPlugin,
-                TowerPlugin,
-                ControlsPlugin,
-                PinballMenuPlugin,
-                PinballEventsPlugin,
-                ProgressPlugin,
-                EnemyPlugin,
-                WavePlugin,
-                LevelPlugin,
-                AnalogCounterPlugin,
-                AudioPlugin,
-                SavePlugin,
-                StatsPlugin,
-            ))
-            .add_plugins((
-                HealthPlugin,
-                hit_fx::HitFxPlugin,
-                PlayerLifePlugin,
-                LightPlugin,
-                FlipperPlugin,
-                BallStarterPlugin,
-                extra::ExtraFieldPlugin,
-                self::ui::UiPlugin,
-                UnlockPlugin,
-            ))
-            .add_systems(
-                OnEnter(GameState::Init),
-                (setup_ambient_lights, spawn_pinball_world, start_game),
-            )
-            .add_systems(
-                Update,
-                (tick_ingame_timer_system, on_set_pause_system).run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(
-                Update,
-                (on_resume_game_system).run_if(in_state(GameState::Pause)),
-            )
-            .add_systems(
-                Update,
-                save_and_exit_system.run_if(in_state(GameState::Ingame)),
-            )
-            .add_systems(OnEnter(AppState::Game), init_game)
-            .add_systems(
-                OnExit(AppState::Game),
-                (despawn_game_system, reset_game_state),
-            )
-            .add_systems(
-                OnEnter(GameState::GameOver),
-                (game_over::spawn, pause_on_game_over),
-            )
-            .add_systems(
-                Update,
-                (
-                    crate::menu::tools::menu_btn::system,
-                    crate::menu::tools::menu_btn::focus_system,
-                    crate::menu::tools::hover_focus_system,
-                    crate::menu::gamepad::navigation_system,
-                    crate::menu::gamepad::activate_system,
-                    crate::menu::focus_first_widget,
-                    game_over::action_handler,
-                )
-                    .run_if(in_state(GameState::GameOver)),
-            )
-            .add_systems(OnExit(GameState::GameOver), despawn_game_system);
-    }
+pub fn plugin(app: &mut App) {
+    app.init_state::<GameState>()
+        .init_resource::<IngameTime>()
+        .add_plugins((
+            load_assets,
+            ball::plugin,
+            camera::plugin,
+            tower::plugin,
+            controls::plugin,
+            pinball_menu::plugin,
+            events::plugin,
+            progress::plugin,
+            enemy::plugin,
+            wave::plugin,
+            level::plugin,
+            analog_counter::plugin,
+            audio::plugin,
+            save::plugin,
+            stats::plugin,
+        ))
+        .add_plugins((
+            health::plugin,
+            hit_fx::plugin,
+            player_life::plugin,
+            light::plugin,
+            flipper::plugin,
+            ball_starter::plugin,
+            extra::plugin,
+            ui::plugin,
+            unlock::plugin,
+        ))
+        .add_systems(
+            OnEnter(GameState::Init),
+            (setup_ambient_lights, spawn_pinball_world, start_game),
+        )
+        .add_systems(
+            Update,
+            (tick_ingame_timer_system, save_and_exit_system).run_if(in_state(GameState::Ingame)),
+        )
+        .add_systems(OnEnter(AppState::Game), init_game)
+        .add_systems(
+            OnExit(AppState::Game),
+            (despawn_game_system, reset_game_state),
+        )
+        .add_systems(OnEnter(GameState::Pause), pause_times)
+        .add_systems(OnEnter(GameState::Ingame), resume_times)
+        .add_systems(
+            OnEnter(GameState::GameOver),
+            (game_over::spawn, pause_times),
+        )
+        .add_systems(
+            Update,
+            game_over::action_handler.run_if(in_state(GameState::GameOver)),
+        )
+        .add_systems(OnExit(GameState::GameOver), despawn_game_system);
 }
 
 fn init_game(mut game_state: ResMut<NextState<GameState>>) {
@@ -175,14 +129,11 @@ fn save_and_exit_system(
 fn start_game(
     mut cmds: Commands,
     mut next_game_state: ResMut<NextState<GameState>>,
-    mut ev_state: ResMut<NextState<EventState>>,
     mut ui_state: ResMut<NextState<UiState>>,
 ) {
     cmds.insert_resource(IngameTime::default());
     next_game_state.set(GameState::Ingame);
-    ev_state.set(EventState::Active);
     ui_state.set(UiState::Controls);
-    cmds.insert_resource(player_life::GameOverDelay::default());
 }
 
 #[derive(Resource, Deref, DerefMut, Default)]
@@ -198,7 +149,6 @@ fn setup_ambient_lights(mut cmds: Commands, g_sett: Res<GraphicsSettings>) {
         brightness: 0.2,
         affects_lightmapped_meshes: true,
     });
-    // directional 'sun' light
     cmds.spawn((
         DirectionalLight {
             illuminance: 8000.0,
@@ -209,53 +159,14 @@ fn setup_ambient_lights(mut cmds: Commands, g_sett: Res<GraphicsSettings>) {
     ));
 }
 
-#[derive(Message)]
-pub struct PauseGameEvent;
-
-fn on_set_pause_system(
-    evr: MessageReader<PauseGameEvent>,
-    mut set_game_state: ResMut<NextState<GameState>>,
-    mut physics_time: ResMut<Time<Physics>>,
-    mut virtual_time: ResMut<Time<Virtual>>,
-) {
-    if !evr.is_empty() {
-        log!("⏸️ Pause Game");
-        set_game_state.set(GameState::Pause);
-        pause_times(&mut physics_time, &mut virtual_time);
-    }
+fn pause_times(mut physics: ResMut<Time<Physics>>, mut clock: ResMut<Time<Virtual>>) {
+    physics.pause();
+    clock.pause();
 }
 
-#[derive(Message)]
-pub struct ResumeGameEvent;
-
-fn on_resume_game_system(
-    evr: MessageReader<ResumeGameEvent>,
-    mut set_game_state: ResMut<NextState<GameState>>,
-    mut physics_time: ResMut<Time<Physics>>,
-    mut virtual_time: ResMut<Time<Virtual>>,
-) {
-    if !evr.is_empty() {
-        log!("️⏯️ Resume Game");
-        set_game_state.set(GameState::Ingame);
-        resume_times(&mut physics_time, &mut virtual_time);
-    }
-}
-
-fn pause_times(physics_time: &mut Time<Physics>, virtual_time: &mut Time<Virtual>) {
-    physics_time.pause();
-    virtual_time.pause();
-}
-
-fn resume_times(physics_time: &mut Time<Physics>, virtual_time: &mut Time<Virtual>) {
-    physics_time.unpause();
-    virtual_time.unpause();
-}
-
-fn pause_on_game_over(
-    mut physics_time: ResMut<Time<Physics>>,
-    mut virtual_time: ResMut<Time<Virtual>>,
-) {
-    pause_times(&mut physics_time, &mut virtual_time);
+fn resume_times(mut physics: ResMut<Time<Physics>>, mut clock: ResMut<Time<Virtual>>) {
+    physics.unpause();
+    clock.unpause();
 }
 
 type QGameRoots<'w, 's> = Query<
@@ -273,14 +184,14 @@ type QGameRoots<'w, 's> = Query<
 
 fn despawn_game_system(
     mut cmds: Commands,
-    mut physics_time: ResMut<Time<Physics>>,
-    mut virtual_time: ResMut<Time<Virtual>>,
+    physics_time: ResMut<Time<Physics>>,
+    virtual_time: ResMut<Time<Virtual>>,
     q_game: QGameRoots,
 ) {
     for entity in &q_game {
-        cmds.entity(entity).despawn();
+        cmds.entity(entity).try_despawn();
     }
-    resume_times(&mut physics_time, &mut virtual_time);
+    resume_times(physics_time, virtual_time);
 }
 
 fn reset_game_state(mut game_state: ResMut<NextState<GameState>>) {
